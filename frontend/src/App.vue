@@ -1,7 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { fetchSiteContent, prefetchSiteContent, readCachedSiteContent } from '@/api/cms';
+import {
+  ensureDisplayMediaUrl,
+  getDisplayMediaUrl,
+  isCloudMediaUrl,
+  preloadPayloadMedia,
+} from '@/api/media';
+import AdminPanel from '@/components/AdminPanel.vue';
 import LanyardBadge from '@/components/LanyardBadge.vue';
-import { CASES, MEDIA } from '@/data/cases';
+import ResumeDrawer from '@/components/ResumeDrawer.vue';
+import { DEFAULT_CASES, DEFAULT_CONFIG } from '@/data/cases';
+import type { PortfolioCase, SiteConfig, SiteContentPayload } from '@/types/cms';
 
 type Mode = 'hero' | 'case';
 
@@ -15,11 +25,39 @@ const EASE_OUT = 'cubic-bezier(.2,.8,.2,1)';
 const EASE_IN = 'cubic-bezier(.5,0,.75,0)';
 const EASE_GLIDE = 'cubic-bezier(.65,0,.35,1)';
 
+// Start cloud prefetch immediately before component mount
+const initialCloudPrefetch = prefetchSiteContent();
+const cachedCloudBoot = readCachedSiteContent();
+if (cachedCloudBoot) {
+  preloadPayloadMedia(cachedCloudBoot);
+  if (typeof document !== 'undefined' && cachedCloudBoot.config.site_title) {
+    document.title = cachedCloudBoot.config.site_title;
+  }
+}
+
+// Dynamic CMS state (hydrated from local cache immediately if available, else waits for cloud before paint)
+const siteConfig = ref<SiteConfig>(
+  cachedCloudBoot
+    ? cachedCloudBoot.config
+    : JSON.parse(JSON.stringify(DEFAULT_CONFIG))
+);
+const cases = ref<PortfolioCase[]>(
+  cachedCloudBoot
+    ? cachedCloudBoot.cases
+    : JSON.parse(JSON.stringify(DEFAULT_CASES))
+);
+const hasResolvedData = ref(Boolean(cachedCloudBoot));
+const contentReady = ref(false);
+
 const mode = ref<Mode>('hero');
 const isCasePose = ref(false);
 const isMobile = ref(false);
 const isGliding = ref(false);
 const currentIndex = ref(0);
+
+// Overlays
+const resumeOpen = ref(false);
+const adminOpen = ref(false);
 
 const pre = reactive({
   tags: [true, true, true, true],
@@ -50,22 +88,45 @@ const mobBadgeRef = ref<InstanceType<typeof LanyardBadge> | null>(null);
 const tag1Ref = ref<HTMLElement | null>(null);
 const tag2Ref = ref<HTMLElement | null>(null);
 const tag3Ref = ref<HTMLElement | null>(null);
-const tag4Ref = ref<HTMLElement | null>(null);
 const hintRef = ref<HTMLElement | null>(null);
 
 const ticketRef = ref<HTMLElement | null>(null);
 const descRef = ref<HTMLElement | null>(null);
 const caseVideoRefs = ref<(HTMLVideoElement | null)[]>([]);
 
-const activeCase = computed(() => CASES[currentIndex.value]);
-const caseCounter = computed(
-  () => `${String(currentIndex.value + 1).padStart(2, '0')} / ${String(CASES.length).padStart(2, '0')}`
-);
+const activeCase = computed<PortfolioCase>(() => {
+  if (!cases.value.length) return DEFAULT_CASES[0];
+  return cases.value[currentIndex.value] || cases.value[0];
+});
+
+const caseCounter = computed(() => {
+  const total = Math.max(1, cases.value.length);
+  const cur = Math.min(currentIndex.value + 1, total);
+  return `${String(cur).padStart(2, '0')} / ${String(total).padStart(2, '0')}`;
+});
+
+const heroPlateSrc = computed(() => getDisplayMediaUrl(siteConfig.value.hero_plate_url));
+const casePlateSrc = computed(() => getDisplayMediaUrl(siteConfig.value.case_plate_url));
+
+// Only overlay the foreground cutout if it is explicitly set and not the stale default
+// cutout paired with a user-replaced hero background plate.
+const heroCutoutSrc = computed(() => {
+  const rawCutout = siteConfig.value.hero_cutout_url?.trim() || '';
+  if (!rawCutout) return '';
+  const rawPlate = siteConfig.value.hero_plate_url?.trim() || '';
+  const isCustomPlate = Boolean(rawPlate) && rawPlate !== DEFAULT_CONFIG.hero_plate_url;
+  const isDefaultCutout = rawCutout === DEFAULT_CONFIG.hero_cutout_url;
+  if (isCustomPlate && isDefaultCutout) {
+    return '';
+  }
+  return getDisplayMediaUrl(rawCutout);
+});
 
 // Runtime state
 let busy = false;
 let transReady = false;
 let transBlobUrl: string | null = null;
+let loadedTransSrc = '';
 let lastWheel = 0;
 let touchStartX = 0;
 let touchStartY = 0;
@@ -74,9 +135,10 @@ let swayAnims: Animation[] = [];
 let heroOutAnims: Animation[] = [];
 let failsafeTimer: number | null = null;
 
-const rmQuery = typeof window !== 'undefined'
-  ? window.matchMedia('(prefers-reduced-motion: reduce)')
-  : null;
+const rmQuery =
+  typeof window !== 'undefined'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null;
 const isReducedMotion = () => Boolean(rmQuery?.matches);
 const dur = (ms: number) => (isReducedMotion() ? 0 : ms);
 
@@ -120,7 +182,7 @@ function getScriptEls(): HTMLElement[] {
 }
 
 function getTagEls(): HTMLElement[] {
-  return [tag1Ref.value, tag2Ref.value, tag3Ref.value, tag4Ref.value].filter(
+  return [tag1Ref.value, tag2Ref.value, tag3Ref.value].filter(
     (el): el is HTMLElement => Boolean(el)
   );
 }
@@ -131,10 +193,80 @@ function getDescChildren(): HTMLElement[] {
 }
 
 function setCaseVideoRef(el: unknown, index: number) {
-  caseVideoRefs.value[index] = (el as HTMLVideoElement | null) ?? null;
+  const vid = (el as HTMLVideoElement | null) ?? null;
+  caseVideoRefs.value[index] = vid;
+  if (vid && mode.value === 'case') {
+    const isCurrent = index === currentIndex.value;
+    vid.style.opacity = isCurrent ? '1' : '0';
+    if (isCurrent && !adminOpen.value && vid.src) {
+      const p = vid.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+  }
 }
 
-// Section 7: Frame fitting & pose computation
+function isOverlayActive(): boolean {
+  return resumeOpen.value || adminOpen.value;
+}
+
+async function applyContentPayload(payload: SiteContentPayload) {
+  if (payload.config) {
+    siteConfig.value = payload.config;
+    if (payload.config.site_title) {
+      document.title = payload.config.site_title;
+    }
+  }
+  if (Array.isArray(payload.cases) && payload.cases.length > 0) {
+    cases.value = payload.cases;
+    caseVideoRefs.value.length = payload.cases.length;
+    if (currentIndex.value >= payload.cases.length) {
+      currentIndex.value = 0;
+    }
+  }
+  hasResolvedData.value = true;
+  await nextTick();
+  place(mode.value);
+
+  if (mode.value === 'case' && !adminOpen.value) {
+    caseVideoRefs.value.forEach((v, idx) => {
+      if (!v) return;
+      v.style.opacity = idx === currentIndex.value ? '1' : '0';
+    });
+    playOnly(currentIndex.value);
+  }
+}
+
+watch(
+  () => siteConfig.value.transition_video_url,
+  (url) => {
+    if (hasResolvedData.value && url && url !== loadedTransSrc) {
+      loadTransitionBlob(url);
+    }
+  }
+);
+
+async function ensureHeroVisualsReady(cfg: SiteConfig): Promise<void> {
+  const urls = new Set<string>();
+  const rawPlate = cfg.hero_plate_url?.trim() || '';
+  const rawCutout = cfg.hero_cutout_url?.trim() || '';
+  const isCustomPlate = Boolean(rawPlate) && rawPlate !== DEFAULT_CONFIG.hero_plate_url;
+  const isDefaultCutout = rawCutout === DEFAULT_CONFIG.hero_cutout_url;
+
+  [
+    rawPlate,
+    !(isCustomPlate && isDefaultCutout) ? rawCutout : '',
+    cfg.badge_image_url?.trim() || '',
+    cfg.badge_photo_url?.trim() || '',
+  ].forEach((u) => {
+    if (u && isCloudMediaUrl(u)) {
+      urls.add(u);
+    }
+  });
+
+  if (!urls.size) return;
+  await Promise.all(Array.from(urls, (u) => ensureDisplayMediaUrl(u).catch(() => '')));
+}
+
 function computePose(targetMode: Mode): Pose {
   const W = window.innerWidth;
   const H = window.innerHeight;
@@ -163,7 +295,6 @@ function computePose(targetMode: Mode): Pose {
     return { s, x: (W - 1440 * s) / 2, y };
   }
 
-  // Mobile / tablet (<= 820px)
   if (targetMode === 'hero') {
     const s = Math.min(W / 650, (0.62 * H) / 810);
     return { s, x: W / 2 - 805 * s, y: H - 790 * s };
@@ -206,7 +337,7 @@ function place(targetMode: Mode) {
   isMobile.value = W <= 820;
 
   if (isMobile.value) {
-    const mbWidth = mobBadgeBoxRef.value?.offsetWidth || W * 0.27;
+    const mbWidth = mobBadgeBoxRef.value?.offsetWidth || Math.min(W * 0.78, 340);
     const th = ticketRef.value?.offsetHeight || 160;
     document.documentElement.style.setProperty('--mbs', String(mbWidth / 582));
     document.documentElement.style.setProperty('--th', `${th}px`);
@@ -223,7 +354,6 @@ function place(targetMode: Mode) {
   }
 }
 
-// Badge sway & hover swing (§8)
 function stopSway() {
   swayAnims.forEach((a) => a.cancel());
   swayAnims = [];
@@ -247,7 +377,7 @@ function startSway() {
 }
 
 function onBadgeSwing() {
-  if (mode.value !== 'hero' || busy || isReducedMotion()) return;
+  if (mode.value !== 'hero' || busy || isReducedMotion() || isOverlayActive()) return;
   for (const el of getBadgeEls()) {
     el.animate(
       [
@@ -266,7 +396,6 @@ function onBadgeSwing() {
   }
 }
 
-// Entrance choreography (§8)
 function revealPreImmediately() {
   pre.tags = [false, false, false, false];
   pre.wm = false;
@@ -294,7 +423,6 @@ function runEntrance() {
     return;
   }
 
-  // 4 nav tags
   getTagEls().forEach((el, i) => {
     const anim = el.animate(
       [
@@ -315,7 +443,6 @@ function runEntrance() {
     };
   });
 
-  // Wordmark (desktop + mobile)
   getWmEls().forEach((el) => {
     const anim = el.animate(
       [
@@ -336,7 +463,6 @@ function runEntrance() {
     };
   });
 
-  // Script (desktop + mobile)
   getScriptEls().forEach((el) => {
     const anim = el.animate(
       [
@@ -357,7 +483,6 @@ function runEntrance() {
     };
   });
 
-  // Badge (desktop + mobile)
   const badges = getBadgeEls();
   let badgesFinished = 0;
   badges.forEach((el) => {
@@ -386,18 +511,14 @@ function runEntrance() {
     };
   });
 
-  // Hint
   if (hintRef.value) {
     const hintEl = hintRef.value;
-    const anim = hintEl.animate(
-      [{ opacity: 0 }, { opacity: 0.85 }],
-      {
-        duration: 600,
-        delay: 1800,
-        easing: EASE_OUT,
-        fill: 'both',
-      }
-    );
+    const anim = hintEl.animate([{ opacity: 0 }, { opacity: 0.85 }], {
+      duration: 600,
+      delay: 1800,
+      easing: EASE_OUT,
+      fill: 'both',
+    });
     anim.onfinish = () => {
       hintEl.classList.remove('pre');
       pre.hint = false;
@@ -406,7 +527,6 @@ function runEntrance() {
   }
 }
 
-// Hero out & hero in helpers (§9 & §12)
 function clearHeroOutAnims() {
   heroOutAnims.forEach((a) => a.cancel());
   heroOutAnims = [];
@@ -501,7 +621,6 @@ function heroIn() {
   }
 }
 
-// Case screen video management (§10 & §11)
 function preloadCase(idx: number) {
   const vid = caseVideoRefs.value[idx];
   if (!vid) return;
@@ -539,7 +658,6 @@ function flashScreen(peak: number, ms: number) {
   );
 }
 
-// Ticket & description enter / leave (§10 & §11)
 async function caseIn(idx: number, first: boolean) {
   currentIndex.value = idx;
   await nextTick();
@@ -646,55 +764,80 @@ function caseOut(): Promise<void> {
   return Promise.all(anims).then(() => {});
 }
 
-// Section 9: Hero -> Laptop Dive
-function playTransitionClip(): Promise<void> {
+function playTransitionClip(rate: number): Promise<{ stalled: boolean }> {
   return new Promise((resolve) => {
     const trans = transRef.value;
     if (!trans) {
-      resolve();
+      resolve({ stalled: true });
       return;
     }
 
+    trans.muted = true;
+    trans.defaultMuted = true;
+    trans.playsInline = true;
+
     let finished = false;
-    const finish = () => {
+    const finish = (stalled: boolean) => {
       if (finished) return;
       finished = true;
-      cancelAnimationFrame(transRaf);
-      trans.removeEventListener('ended', finish);
-      trans.pause();
-      resolve();
-    };
-
-    trans.addEventListener('ended', finish, { once: true });
-
-    const safety = window.setTimeout(finish, 3600);
-    const wrappedFinish = () => {
       window.clearTimeout(safety);
-      finish();
+      cancelAnimationFrame(transRaf);
+      trans.removeEventListener('ended', onEnded);
+      trans.removeEventListener('error', onError);
+      trans.pause();
+      resolve({ stalled });
     };
+
+    const onEnded = () => finish(false);
+    const onError = () => finish(true);
+
+    trans.addEventListener('ended', onEnded, { once: true });
+    trans.addEventListener('error', onError, { once: true });
+
+    const dInit = trans.duration;
+    const expectedMs =
+      dInit && Number.isFinite(dInit) && dInit > 0 ? Math.ceil((dInit / rate) * 1000) : 2800;
+    const safety = window.setTimeout(() => finish(false), Math.max(3800, expectedMs + 1200));
+
+    // Set a single constant playbackRate strictly below 2.0x so WebKit/Safari, Firefox,
+    // and mobile hardware decoders stay in full-frame decoding mode instead of freezing
+    // on I-frames (the built-in MP4 has sparse keyframes).
+    trans.defaultPlaybackRate = rate;
+    trans.playbackRate = rate;
+
+    const startedAt = performance.now();
+    const startPos = trans.currentTime;
 
     const tick = () => {
       if (finished) return;
       const d = trans.duration;
-      const p = d && Number.isFinite(d) && d > 0 ? trans.currentTime / d : 0;
-      if (trans.ended || p >= 0.995) {
-        wrappedFinish();
+      const cur = trans.currentTime;
+      const p = d && Number.isFinite(d) && d > 0 ? cur / d : 0;
+      if (trans.ended || (d && Number.isFinite(d) && d > 0 && (p >= 0.992 || cur >= d - 0.04))) {
+        finish(false);
         return;
       }
-      trans.playbackRate = Math.max(1.2, 1.8 + 2.4 * Math.sin(Math.PI * Math.min(p * 1.08, 1)));
+
+      // If playback fails to advance (e.g., iOS Low Power Mode or strict autoplay block),
+      // exit promptly into a smooth crossfade instead of freezing on a single frame.
+      if (performance.now() - startedAt > 750 && cur - startPos < 0.03) {
+        finish(true);
+        return;
+      }
+
       transRaf = requestAnimationFrame(tick);
     };
 
-    trans.playbackRate = 1.8;
     const playPromise = trans.play();
     if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch(() => wrappedFinish());
+      playPromise.catch(() => finish(true));
     }
     transRaf = requestAnimationFrame(tick);
   });
 }
 
-async function arriveCase() {
+async function arriveCase(targetIdx = 0) {
+  const safeIdx = Math.max(0, Math.min(targetIdx, Math.max(0, cases.value.length - 1)));
   mode.value = 'case';
   setCaseBodyClass(true);
 
@@ -710,16 +853,15 @@ async function arriveCase() {
 
   flashScreen(0.55, 600);
 
-  // Reset all case videos then reveal video 0
   caseVideoRefs.value.forEach((v, idx) => {
     if (!v) return;
     v.getAnimations().forEach((a) => a.cancel());
-    v.style.opacity = idx === 0 ? '1' : '0';
+    v.style.opacity = idx === safeIdx ? '1' : '0';
   });
 
-  const firstVid = caseVideoRefs.value[0];
-  if (firstVid && !isReducedMotion()) {
-    const a = firstVid.animate(
+  const activeVid = caseVideoRefs.value[safeIdx];
+  if (activeVid && !isReducedMotion()) {
+    const a = activeVid.animate(
       [
         { opacity: 0, transform: 'scale(1.06)' },
         { opacity: 1, transform: 'scale(1)' },
@@ -727,29 +869,30 @@ async function arriveCase() {
       { duration: 700, easing: EASE_OUT, fill: 'both' }
     );
     a.onfinish = () => {
-      firstVid.style.opacity = '1';
+      activeVid.style.opacity = '1';
       a.cancel();
     };
   }
 
-  playOnly(0);
-  await caseIn(0, true);
-  preloadCase(1);
+  playOnly(safeIdx);
+  await caseIn(safeIdx, true);
+  if (cases.value.length > 1) {
+    preloadCase((safeIdx + 1) % cases.value.length);
+  }
 
   await wait(dur(700));
   isGliding.value = false;
   setBusy(false);
 }
 
-async function toCase() {
+async function toCase(targetIdx = 0) {
   if (busy || mode.value === 'case') return;
   setBusy(true);
 
-  // Ensure case 0 content is measured for mobile placement before dive
-  currentIndex.value = 0;
+  const safeIdx = Math.max(0, Math.min(targetIdx, Math.max(0, cases.value.length - 1)));
+  currentIndex.value = safeIdx;
   await nextTick();
 
-  // 1. heroOut
   heroOut();
   await wait(dur(330));
 
@@ -758,8 +901,9 @@ async function toCase() {
   const cut = cutRef.value;
   const casePlate = casePlateRef.value;
 
-  // 2. Fallback when reduced motion or transition clip not ready
-  if (isReducedMotion() || !transReady || !trans) {
+  const canPlayTrans = Boolean(trans && (transReady || trans.readyState >= 2) && trans.src);
+
+  if (isReducedMotion() || !canPlayTrans || !trans) {
     isGliding.value = false;
     place('case');
     if (casePlate) {
@@ -779,12 +923,17 @@ async function toCase() {
     }
     if (plate) plate.style.visibility = 'hidden';
     if (cut) cut.style.opacity = '0';
-    await arriveCase();
+    await arriveCase(safeIdx);
     return;
   }
 
-  // 3. Hand-off to transition video & glide camera
-  trans.currentTime = 0;
+  if (trans.currentTime > 0.05) {
+    try {
+      trans.currentTime = 0;
+    } catch {
+      // Ignore seek errors on browsers still buffering
+    }
+  }
   trans.style.opacity = '1';
 
   await nextFrame();
@@ -805,35 +954,50 @@ async function toCase() {
     };
   }
 
-  document.documentElement.style.setProperty('--glide', '1.6s');
+  const transRate = 1.85;
+  const clipDur = trans.duration;
+  const glideSec =
+    clipDur && Number.isFinite(clipDur) && clipDur > 0
+      ? Math.min(2.8, Math.max(1.2, clipDur / transRate))
+      : 2.2;
+
+  document.documentElement.style.setProperty('--glide', `${glideSec.toFixed(2)}s`);
   isGliding.value = true;
   await nextTick();
   place('case');
 
-  // 4. Play transition clip with eased speed curve (~1.72s)
-  await playTransitionClip();
+  const { stalled } = await playTransitionClip(transRate);
 
-  // 5. Seamless frame swap to crisp caseplate
   if (casePlate) {
     casePlate.getAnimations().forEach((a) => a.cancel());
     casePlate.style.filter = 'none';
-    casePlate.style.opacity = '1';
+    if (stalled && !isReducedMotion()) {
+      const fadeIn = casePlate.animate([{ opacity: 0 }, { opacity: 1 }], {
+        duration: 420,
+        easing: EASE_OUT,
+        fill: 'forwards',
+      });
+      await fadeIn.finished.catch(() => {});
+      casePlate.style.opacity = '1';
+      fadeIn.cancel();
+    } else {
+      casePlate.style.opacity = '1';
+    }
   }
   trans.style.opacity = '0';
 
-  await arriveCase();
+  await arriveCase(safeIdx);
 }
 
-// Section 11: Switch cases in place
 async function swapTo(nextIdx: number) {
-  if (busy || mode.value !== 'case') return;
+  if (busy || mode.value !== 'case' || !cases.value.length) return;
+  if (nextIdx === currentIndex.value) return;
   setBusy(true);
 
   const prevIdx = currentIndex.value;
   const oldVid = caseVideoRefs.value[prevIdx];
   const newVid = caseVideoRefs.value[nextIdx];
 
-  // 1. Out in parallel: ticket + desc + old video
   const oldFadePromise =
     oldVid && !isReducedMotion()
       ? oldVid
@@ -847,17 +1011,14 @@ async function swapTo(nextIdx: number) {
 
   await Promise.all([caseOut(), oldFadePromise]);
 
-  // 2. Pause old video
   if (oldVid) {
     oldVid.pause();
     oldVid.getAnimations().forEach((a) => a.cancel());
     oldVid.style.opacity = '0';
   }
 
-  // 3. Flash
   flashScreen(0.35, 420);
 
-  // 4. Reveal new video
   if (newVid) {
     newVid.getAnimations().forEach((a) => a.cancel());
     newVid.style.opacity = '1';
@@ -876,22 +1037,20 @@ async function swapTo(nextIdx: number) {
     }
   }
 
-  // 5. Play new video, animate ticket/desc in, preload next
   playOnly(nextIdx);
   await caseIn(nextIdx, false);
-  preloadCase((nextIdx + 1) % CASES.length);
+  if (cases.value.length > 1) {
+    preloadCase((nextIdx + 1) % cases.value.length);
+  }
 
-  // 6. Release busy
   await wait(dur(520));
   setBusy(false);
 }
 
-// Section 12: Back to Hero
 async function toHero() {
   if (busy || mode.value === 'hero') return;
   setBusy(true);
 
-  // 1. caseOut + pause videos + fade screen out
   const screenEl = screenRef.value;
   const screenFade =
     screenEl && !isReducedMotion()
@@ -907,7 +1066,6 @@ async function toHero() {
   pauseAllCaseVideos();
   const outPromise = caseOut();
 
-  // 2. Remove is-case, glide camera back to hero
   mode.value = 'hero';
   setCaseBodyClass(false);
 
@@ -916,7 +1074,6 @@ async function toHero() {
   await nextTick();
   place('hero');
 
-  // 3. Unhide plate & fade cutout back in
   const plate = plateRef.value;
   const cut = cutRef.value;
   const casePlate = casePlateRef.value;
@@ -941,7 +1098,6 @@ async function toHero() {
     }
   }
 
-  // 4. Blurred zoom-out reveal between caseplate & plate
   if (casePlate) {
     casePlate.getAnimations().forEach((a) => a.cancel());
     if (isReducedMotion()) {
@@ -975,7 +1131,6 @@ async function toHero() {
     plZoom.onfinish = () => plZoom.cancel();
   }
 
-  // Clean up screen opacity after fade finishes
   screenFade.then(() => {
     if (screenEl) {
       screenEl.getAnimations().forEach((a) => a.cancel());
@@ -988,11 +1143,9 @@ async function toHero() {
     });
   });
 
-  // 5. After 250ms, run heroIn
   await wait(dur(250));
   heroIn();
 
-  // 6. Release busy after 1000ms total (750ms remaining)
   await Promise.all([outPromise, wait(dur(750))]);
   if (transRef.value && transReady) {
     transRef.value.currentTime = 0;
@@ -1001,18 +1154,45 @@ async function toHero() {
   setBusy(false);
 }
 
-// Navigation actions
+// Navigation & Overlay Actions
 function onPortfolioClick() {
-  if (mode.value === 'hero') toCase();
+  resumeOpen.value = false;
+  adminOpen.value = false;
+  if (mode.value === 'hero') toCase(0);
 }
 
 function onStudioClick() {
+  resumeOpen.value = false;
+  adminOpen.value = false;
   if (mode.value === 'case') toHero();
 }
 
+function onOpenResume() {
+  adminOpen.value = false;
+  resumeOpen.value = true;
+}
+
+function onCloseAdmin() {
+  adminOpen.value = false;
+  if (window.location.hash === '#admin' || window.location.pathname === '/admin') {
+    window.history.replaceState(null, '', '/');
+  }
+  place(mode.value);
+}
+
+function onJumpToCaseFromResume(idx: number) {
+  resumeOpen.value = false;
+  if (mode.value === 'hero') {
+    toCase(idx);
+  } else {
+    swapTo(idx);
+  }
+}
+
 function onNextCase() {
-  if (mode.value !== 'case') return;
-  swapTo((currentIndex.value + 1) % CASES.length);
+  if (mode.value !== 'case' || !cases.value.length) return;
+  if (cases.value.length === 1) return;
+  swapTo((currentIndex.value + 1) % cases.value.length);
 }
 
 function onPrevCase() {
@@ -1024,8 +1204,8 @@ function onPrevCase() {
   }
 }
 
-// Input handlers: wheel, touch, keyboard, resize
 function onWheel(e: WheelEvent) {
+  if (isOverlayActive()) return;
   e.preventDefault();
   if (busy) return;
   if (Math.abs(e.deltaY) < 18) return;
@@ -1034,7 +1214,7 @@ function onWheel(e: WheelEvent) {
   lastWheel = now;
 
   if (mode.value === 'hero') {
-    if (e.deltaY > 0) toCase();
+    if (e.deltaY > 0) toCase(0);
   } else {
     if (e.deltaY > 0) onNextCase();
     else onPrevCase();
@@ -1042,16 +1222,19 @@ function onWheel(e: WheelEvent) {
 }
 
 function onTouchStart(e: TouchEvent) {
+  if (isOverlayActive()) return;
   if (e.touches.length !== 1) return;
   touchStartX = e.touches[0].clientX;
   touchStartY = e.touches[0].clientY;
 }
 
 function onTouchMove(e: TouchEvent) {
+  if (isOverlayActive()) return;
   e.preventDefault();
 }
 
 function onTouchEnd(e: TouchEvent) {
+  if (isOverlayActive()) return;
   if (busy || e.changedTouches.length !== 1) return;
   const dx = e.changedTouches[0].clientX - touchStartX;
   const dy = e.changedTouches[0].clientY - touchStartY;
@@ -1062,7 +1245,7 @@ function onTouchEnd(e: TouchEvent) {
 
   if (mode.value === 'hero') {
     if (dy <= -40 && absY >= absX) {
-      toCase();
+      toCase(0);
     }
   } else {
     if (absX > absY) {
@@ -1076,7 +1259,12 @@ function onTouchEnd(e: TouchEvent) {
 }
 
 function onKeyDown(e: KeyboardEvent) {
-  if (busy) return;
+  if (e.key === 'Escape' && resumeOpen.value) {
+    resumeOpen.value = false;
+    return;
+  }
+
+  if (isOverlayActive() || busy) return;
   const k = e.key;
   const isNextKey = k === 'ArrowDown' || k === 'PageDown' || k === ' ';
   const isRightKey = k === 'ArrowRight';
@@ -1085,7 +1273,7 @@ function onKeyDown(e: KeyboardEvent) {
   if (mode.value === 'hero') {
     if (isNextKey) {
       e.preventDefault();
-      toCase();
+      toCase(0);
     }
   } else {
     if (isNextKey || isRightKey) {
@@ -1103,39 +1291,114 @@ function onResize() {
   place(mode.value);
 }
 
-// Fetch transition clip whole into Blob for instant stall-free playback (§9)
-async function loadTransitionBlob() {
-  const trans = transRef.value;
-  if (!trans) return;
-
-  const markReady = () => {
-    transReady = true;
-  };
-  trans.addEventListener('loadeddata', markReady, { once: true });
-
-  try {
-    const res = await fetch(MEDIA.trans);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const blob = await res.blob();
-    transBlobUrl = URL.createObjectURL(blob);
-    trans.src = transBlobUrl;
-    trans.load();
-  } catch {
-    trans.src = MEDIA.trans;
-    trans.load();
+function onHashChange() {
+  if (window.location.hash === '#admin' || window.location.pathname === '/admin') {
+    adminOpen.value = true;
+    resumeOpen.value = false;
   }
 }
 
-onMounted(() => {
+async function loadTransitionBlob(srcUrl: string) {
+  const trans = transRef.value;
+  if (!trans || !srcUrl) return;
+
+  loadedTransSrc = srcUrl;
+  transReady = false;
+
+  if (transBlobUrl) {
+    URL.revokeObjectURL(transBlobUrl);
+    transBlobUrl = null;
+  }
+
+  trans.muted = true;
+  trans.defaultMuted = true;
+  trans.playsInline = true;
+
+  const markReady = () => {
+    if (loadedTransSrc === srcUrl) {
+      transReady = true;
+    }
+  };
+  trans.addEventListener('loadeddata', markReady, { once: true });
+  trans.addEventListener('canplay', markReady, { once: true });
+
+  try {
+    const playableUrl = await ensureDisplayMediaUrl(srcUrl);
+    if (loadedTransSrc !== srcUrl || !playableUrl) return;
+
+    // Stream direct URLs (/media/... or https://...) natively so Safari/WebKit and Firefox
+    // can use byte-range decoding cleanly instead of stalling on in-memory Blob URLs.
+    // Cloud media assets (cloud-media://) already resolve to a cached Blob URL with explicit MIME.
+    trans.src = playableUrl;
+    trans.load();
+    if (trans.readyState >= 2) {
+      transReady = true;
+    }
+  } catch {
+    if (loadedTransSrc !== srcUrl) return;
+    const fallbackUrl = getDisplayMediaUrl(srcUrl);
+    if (fallbackUrl) {
+      trans.src = fallbackUrl;
+      trans.load();
+    }
+  }
+}
+
+onMounted(async () => {
+  if (window.location.pathname === '/admin' || window.location.hash === '#admin') {
+    adminOpen.value = true;
+  }
+
   place('hero');
 
-  // Load transition video blob in background
-  loadTransitionBlob();
+  window.addEventListener('wheel', onWheel, { passive: false });
+  window.addEventListener('touchstart', onTouchStart, { passive: true });
+  window.addEventListener('touchmove', onTouchMove, { passive: false });
+  window.addEventListener('touchend', onTouchEnd, { passive: true });
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('resize', onResize);
+  window.addEventListener('hashchange', onHashChange);
 
-  // Wait for fonts + plate image, capped at 2.5s, plus 4s failsafe (§8)
+  failsafeTimer = window.setTimeout(() => {
+    hasResolvedData.value = true;
+    contentReady.value = true;
+    void nextTick(() => {
+      place('hero');
+      requestAnimationFrame(() => runEntrance());
+    });
+  }, 5500);
+
+  const contentSync = initialCloudPrefetch
+    .catch(() => fetchSiteContent())
+    .then((payload) => applyContentPayload(payload))
+    .catch(() => {
+      hasResolvedData.value = true;
+    });
+
+  if (cachedCloudBoot) {
+    // Repeat visit: cached cloud data is already active — resolve IndexedDB blobs (~15ms) and reveal immediately
+    await Promise.race([ensureHeroVisualsReady(siteConfig.value), wait(450)]);
+    contentReady.value = true;
+    await nextTick();
+    place('hero');
+    loadTransitionBlob(siteConfig.value.transition_video_url);
+
+    // Let background Firestore sync refresh silently if content changed
+    void contentSync;
+  } else {
+    // Brand-new visit: wait cleanly for Firestore + hero image before revealing so default data never flashes
+    await Promise.race([contentSync, wait(4000)]);
+    hasResolvedData.value = true;
+    await Promise.race([ensureHeroVisualsReady(siteConfig.value), wait(2200)]);
+    contentReady.value = true;
+    await nextTick();
+    place('hero');
+    loadTransitionBlob(siteConfig.value.transition_video_url);
+  }
+
   const plateReady = new Promise<void>((resolve) => {
     const img = plateRef.value;
-    if (!img || img.complete) {
+    if (!img || !img.src || img.complete) {
       resolve();
       return;
     }
@@ -1145,20 +1408,9 @@ onMounted(() => {
 
   const fontsReady = document.fonts ? document.fonts.ready.then(() => {}) : Promise.resolve();
 
-  Promise.race([Promise.all([fontsReady, plateReady]), wait(2500)]).then(() => {
+  Promise.race([Promise.all([fontsReady, plateReady]), wait(1400)]).then(() => {
     requestAnimationFrame(() => runEntrance());
   });
-
-  failsafeTimer = window.setTimeout(() => {
-    requestAnimationFrame(() => runEntrance());
-  }, 4000);
-
-  window.addEventListener('wheel', onWheel, { passive: false });
-  window.addEventListener('touchstart', onTouchStart, { passive: true });
-  window.addEventListener('touchmove', onTouchMove, { passive: false });
-  window.addEventListener('touchend', onTouchEnd, { passive: true });
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('resize', onResize);
 });
 
 onBeforeUnmount(() => {
@@ -1174,28 +1426,36 @@ onBeforeUnmount(() => {
   window.removeEventListener('touchend', onTouchEnd);
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('resize', onResize);
+  window.removeEventListener('hashchange', onHashChange);
   document.body.classList.remove('is-case', 'busy');
 });
 </script>
 
 <template>
   <div ref="stageRef" class="stage" :class="{ 'm-case': isCasePose }">
+    <!-- Minimal ambient boot curtain shown only on first uncached cloud fetch -->
+    <div v-if="!contentReady && !adminOpen" class="boot-curtain" aria-hidden="true">
+      <div class="boot-line"><span class="boot-pulse" /></div>
+    </div>
+
     <!-- 1440 x 810 Scene Frame -->
     <div
       ref="frameRef"
-      class="frame"
-      :class="[isMobile ? 'm-fade' : 'd-fade', { 'm-case': isCasePose, glide: isGliding }]"
+      class="frame stage-boot-layer"
+      :class="[
+        isMobile ? 'm-fade' : 'd-fade',
+        { 'm-case': isCasePose, glide: isGliding, 'boot-hidden': !contentReady },
+      ]"
     >
-      <!-- Hero studio photo plate -->
       <img
+        v-if="hasResolvedData && heroPlateSrc"
         ref="plateRef"
         class="plate"
-        :src="MEDIA.plate"
-        alt="Haldoren standing in green studio holding retro phone and silver laptop"
+        :src="heroPlateSrc"
+        alt="Portfolio hero studio portrait"
         draggable="false"
       />
 
-      <!-- Giant white wordmark behind the cutout (z 3) -->
       <svg
         ref="deskWmRef"
         class="wm"
@@ -1218,62 +1478,67 @@ onBeforeUnmount(() => {
           lengthAdjust="spacingAndGlyphs"
           fill="url(#wmGrad)"
         >
-          HALDOREN
+          {{ siteConfig.wordmark }}
         </text>
       </svg>
 
-      <!-- Man cutout above wordmark (z 4) -->
       <img
+        v-if="hasResolvedData && heroCutoutSrc"
         ref="cutRef"
         class="cut"
-        :src="MEDIA.cut"
+        :src="heroCutoutSrc"
         alt=""
         aria-hidden="true"
         draggable="false"
       />
 
-      <!-- Lanyard badge (z 5) -->
-      <LanyardBadge ref="deskBadgeRef" :class="{ pre: pre.badge }" @swing="onBadgeSwing" />
+      <LanyardBadge
+        v-if="hasResolvedData"
+        ref="deskBadgeRef"
+        :config="siteConfig"
+        :class="{ pre: pre.badge }"
+        @swing="onBadgeSwing"
+      />
 
-      <!-- Handwritten script (z 6) -->
       <div ref="deskScriptRef" class="script" :class="{ pre: pre.script }" aria-hidden="true">
-        motion-design
+        {{ siteConfig.handwriting }}
       </div>
 
-      <!-- Camera dive transition video (z 6) -->
       <video
         ref="transRef"
         class="trans"
         muted
         playsinline
+        webkit-playsinline="true"
+        disablepictureinpicture
         preload="auto"
       />
 
-      <!-- Static high-res laptop case plate (z 7) -->
       <img
+        v-if="hasResolvedData && casePlateSrc"
         ref="casePlateRef"
         class="caseplate"
-        :src="MEDIA.casePlate"
+        :src="casePlateSrc"
         alt="Silver laptop centered facing camera"
         draggable="false"
       />
 
-      <!-- Laptop display screen (z 8) -->
       <div ref="screenRef" class="screen">
         <video
-          v-for="(item, idx) in CASES"
-          :key="item.id"
+          v-for="(item, idx) in cases"
+          :key="`${item.id}-${getDisplayMediaUrl(item.video_url) || item.video_url}`"
           :ref="(el) => setCaseVideoRef(el, idx)"
-          :src="item.video"
+          :src="hasResolvedData ? getDisplayMediaUrl(item.video_url) : ''"
           muted
           loop
           playsinline
+          webkit-playsinline="true"
+          disablepictureinpicture
           :preload="idx === 0 ? 'auto' : 'none'"
         />
         <div ref="flashRef" class="flash" />
       </div>
 
-      <!-- Interactive screen hit area (z 9) -->
       <button
         type="button"
         class="screen-hit"
@@ -1283,56 +1548,48 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Viewport-pinned UI layer (z 20) -->
-    <div class="ui">
-      <!-- Navigation tags -->
-      <button
-        ref="tag1Ref"
-        type="button"
-        class="tag t1"
-        :class="{ pre: pre.tags[0] }"
-        @click="onStudioClick"
-      >
-        my studio
-      </button>
-      <button
-        ref="tag2Ref"
-        type="button"
-        class="tag t2"
-        :class="{ pre: pre.tags[1] }"
-        @click="onPortfolioClick"
-      >
-        portfolio
-      </button>
-      <a
-        ref="tag3Ref"
-        href="#contacts"
-        class="tag t3"
-        :class="{ pre: pre.tags[2] }"
-        @click.prevent
-      >
-        contacts
-      </a>
-      <a
-        ref="tag4Ref"
-        href="#discuss"
-        class="tag t4"
-        :class="{ pre: pre.tags[3] }"
-        @click.prevent
-      >
-        discuss a project
-      </a>
+    <div class="ui stage-boot-layer" :class="{ 'boot-hidden': !contentReady }">
+      <nav class="nav-bar" aria-label="主导航">
+        <div class="nav-group">
+          <button
+            ref="tag1Ref"
+            type="button"
+            class="tag t1"
+            :class="{ pre: pre.tags[0], 'is-active': mode === 'hero' && !resumeOpen }"
+            @click="onStudioClick"
+          >
+            {{ siteConfig.nav_studio }}
+          </button>
+          <button
+            ref="tag2Ref"
+            type="button"
+            class="tag t2"
+            :class="{ pre: pre.tags[1], 'is-active': mode === 'case' && !resumeOpen }"
+            @click="onPortfolioClick"
+          >
+            {{ siteConfig.nav_portfolio }}
+          </button>
+        </div>
+        <button
+          ref="tag3Ref"
+          type="button"
+          class="tag t3"
+          :class="{ pre: pre.tags[2], 'is-active': resumeOpen }"
+          @click="onOpenResume"
+        >
+          {{ siteConfig.nav_resume }}
+        </button>
+      </nav>
 
-      <!-- Centre logo (case mode on desktop) -->
       <button
         type="button"
         class="logo"
-        aria-label="Return to Haldoren studio hero"
+        aria-label="Return to studio hero"
         @click="onStudioClick"
       >
-        HALDOREN
+        {{ siteConfig.wordmark }}
       </button>
 
-      <!-- Mobile-only fixed hero copies -->
       <svg
         ref="mobWmRef"
         class="m-wm m-only"
@@ -1355,7 +1612,7 @@ onBeforeUnmount(() => {
           lengthAdjust="spacingAndGlyphs"
           fill="url(#mWmGrad)"
         >
-          HALDOREN
+          {{ siteConfig.wordmark }}
         </text>
       </svg>
 
@@ -1365,14 +1622,19 @@ onBeforeUnmount(() => {
         :class="{ pre: pre.script }"
         aria-hidden="true"
       >
-        motion-design
+        {{ siteConfig.handwriting }}
       </div>
 
       <div ref="mobBadgeBoxRef" class="m-badge m-only">
-        <LanyardBadge ref="mobBadgeRef" :class="{ pre: pre.badge }" @swing="onBadgeSwing" />
+        <LanyardBadge
+          v-if="hasResolvedData"
+          ref="mobBadgeRef"
+          :config="siteConfig"
+          :class="{ pre: pre.badge }"
+          @swing="onBadgeSwing"
+        />
       </div>
 
-      <!-- Case punched ticket card -->
       <aside ref="ticketRef" class="ticket" aria-label="Case details">
         <span class="hole h-tl" aria-hidden="true" />
         <span class="hole h-tr" aria-hidden="true" />
@@ -1386,14 +1648,12 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
-      <!-- Case description -->
       <div ref="descRef" class="desc">
-        <div class="k">{{ activeCase.key }}</div>
-        <p>{{ activeCase.text }}</p>
+        <div class="k">{{ activeCase.desc_key }}</div>
+        <p>{{ activeCase.description }}</p>
         <div class="num">{{ caseCounter }}</div>
       </div>
 
-      <!-- Prev / Next Case buttons -->
       <button
         type="button"
         class="nav-case prev"
@@ -1431,11 +1691,26 @@ onBeforeUnmount(() => {
         <span class="lbl">next <br />case</span>
       </button>
 
-      <!-- Scroll hint -->
       <div ref="hintRef" class="hint" :class="{ pre: pre.hint }" aria-hidden="true">
         <span class="line"><span class="bead" /></span>
-        <span>scroll into the work</span>
+        <span>{{ siteConfig.scroll_hint }}</span>
       </div>
     </div>
+
+    <ResumeDrawer
+      :open="resumeOpen"
+      :config="siteConfig"
+      :cases="cases"
+      @close="resumeOpen = false"
+      @open-case="onJumpToCaseFromResume"
+    />
+
+    <AdminPanel
+      :open="adminOpen"
+      :config="siteConfig"
+      :cases="cases"
+      @close="onCloseAdmin"
+      @updated="applyContentPayload"
+    />
   </div>
 </template>

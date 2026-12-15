@@ -18,11 +18,13 @@
     "jsx": "react-jsx",
     "paths": {
       "@/*": [
-        "./src/*"
+        "./frontend/src/*"
       ]
     },
     "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
     "noEmit": true
   },
+  "include": ["frontend/src/**/*", "server.ts", "vite.config.ts", "backend/node-fallback.ts", "firebase-applet-config.json"],
   "exclude": ["dist"]
 }

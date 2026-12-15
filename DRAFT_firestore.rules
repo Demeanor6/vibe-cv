@@ -1,0 +1,276 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'huangpridebox@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidBadgeRows(rows) {
+      return rows is list && rows.size() <= 10 &&
+        (rows.size() == 0 || (
+          rows[0] is map &&
+          rows[0].keys().hasAll(['label', 'value']) &&
+          rows[0].keys().hasOnly(['label', 'value']) &&
+          isBoundedString(rows[0].label, 0, 60) &&
+          isBoundedString(rows[0].value, 0, 120)
+        ));
+    }
+
+    function isValidResumeMap(r) {
+      return r is map &&
+        r.keys().hasAll([
+          'name', 'role', 'location', 'availability', 'summary',
+          'email', 'wechat', 'website',
+          'experience', 'education', 'skills', 'awards'
+        ]) &&
+        r.keys().hasOnly([
+          'name', 'role', 'location', 'availability', 'summary',
+          'email', 'wechat', 'website',
+          'experience', 'education', 'skills', 'awards'
+        ]) &&
+        isBoundedString(r.name, 0, 120) &&
+        isBoundedString(r.role, 0, 160) &&
+        isBoundedString(r.location, 0, 120) &&
+        isBoundedString(r.availability, 0, 200) &&
+        isBoundedString(r.summary, 0, 2000) &&
+        isBoundedString(r.email, 0, 160) &&
+        isBoundedString(r.wechat, 0, 120) &&
+        isBoundedString(r.website, 0, 256) &&
+        r.experience is list && r.experience.size() <= 20 &&
+        (r.experience.size() == 0 || r.experience[0] is map) &&
+        r.education is list && r.education.size() <= 10 &&
+        (r.education.size() == 0 || r.education[0] is map) &&
+        r.skills is list && r.skills.size() <= 15 &&
+        (r.skills.size() == 0 || r.skills[0] is map) &&
+        r.awards is list && r.awards.size() <= 20 &&
+        (r.awards.size() == 0 || r.awards[0] is map);
+    }
+
+    function isValidSiteConfig(data) {
+      return data.keys().hasAll([
+          'site_title', 'wordmark', 'handwriting', 'scroll_hint',
+          'nav_studio', 'nav_portfolio', 'nav_resume', 'nav_admin',
+          'hero_plate_url', 'hero_cutout_url', 'badge_image_url', 'badge_photo_url',
+          'case_plate_url', 'transition_video_url',
+          'badge_title_line1', 'badge_title_line2', 'badge_year', 'badge_role',
+          'badge_rows', 'resume', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'site_title', 'wordmark', 'handwriting', 'scroll_hint',
+          'nav_studio', 'nav_portfolio', 'nav_resume', 'nav_admin',
+          'hero_plate_url', 'hero_cutout_url', 'badge_image_url', 'badge_photo_url',
+          'case_plate_url', 'transition_video_url',
+          'badge_title_line1', 'badge_title_line2', 'badge_year', 'badge_role',
+          'badge_rows', 'resume', 'updatedAt'
+        ]) &&
+        isBoundedString(data.site_title, 0, 200) &&
+        isBoundedString(data.wordmark, 0, 80) &&
+        isBoundedString(data.handwriting, 0, 120) &&
+        isBoundedString(data.scroll_hint, 0, 120) &&
+        isBoundedString(data.nav_studio, 0, 60) &&
+        isBoundedString(data.nav_portfolio, 0, 60) &&
+        isBoundedString(data.nav_resume, 0, 60) &&
+        isBoundedString(data.nav_admin, 0, 60) &&
+        isBoundedString(data.hero_plate_url, 0, 2048) &&
+        isBoundedString(data.hero_cutout_url, 0, 2048) &&
+        isBoundedString(data.badge_image_url, 0, 2048) &&
+        isBoundedString(data.badge_photo_url, 0, 2048) &&
+        isBoundedString(data.case_plate_url, 0, 2048) &&
+        isBoundedString(data.transition_video_url, 0, 2048) &&
+        isBoundedString(data.badge_title_line1, 0, 60) &&
+        isBoundedString(data.badge_title_line2, 0, 60) &&
+        isBoundedString(data.badge_year, 0, 20) &&
+        isBoundedString(data.badge_role, 0, 120) &&
+        isValidBadgeRows(data.badge_rows) &&
+        isValidResumeMap(data.resume) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidPortfolioCase(data) {
+      return data.keys().hasAll([
+          'id', 'order', 'title', 'client', 'category', 'year',
+          'desc_key', 'description', 'video_url', 'external_link',
+          'isPublished', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'order', 'title', 'client', 'category', 'year',
+          'desc_key', 'description', 'video_url', 'external_link',
+          'isPublished', 'updatedAt'
+        ]) &&
+        data.id is int && data.id >= 1 &&
+        data.order is int && data.order >= 0 && data.order <= 10000 &&
+        isBoundedString(data.title, 1, 120) &&
+        isBoundedString(data.client, 0, 120) &&
+        isBoundedString(data.category, 0, 120) &&
+        isBoundedString(data.year, 0, 20) &&
+        isBoundedString(data.desc_key, 0, 120) &&
+        isBoundedString(data.description, 0, 600) &&
+        isBoundedString(data.video_url, 0, 2048) &&
+        isBoundedString(data.external_link, 0, 2048) &&
+        data.isPublished is bool &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'role', 'createdAt']) &&
+        isBoundedString(data.email, 3, 160) &&
+        data.role == 'admin' &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidMediaAsset(data) {
+      return data.keys().hasAll([
+          'category', 'filename', 'contentType', 'size', 'chunkCount', 'isPublished', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'category', 'filename', 'contentType', 'size', 'chunkCount', 'isPublished', 'updatedAt'
+        ]) &&
+        isBoundedString(data.category, 1, 40) &&
+        isBoundedString(data.filename, 1, 200) &&
+        isBoundedString(data.contentType, 3, 120) &&
+        data.size is int && data.size >= 1 && data.size <= 26214400 &&
+        data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 60 &&
+        data.isPublished is bool &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidMediaChunk(data) {
+      return data.keys().hasAll(['index', 'data', 'updatedAt']) &&
+        data.keys().hasOnly(['index', 'data', 'updatedAt']) &&
+        data.index is int && data.index >= 0 && data.index <= 59 &&
+        isBoundedString(data.data, 1, 700000) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // 3. Singleton Site Configuration (/site_config/main)
+    match /site_config/{configId} {
+      allow get: if isValidId(configId) && configId == 'main';
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(configId) && configId == 'main' &&
+        isValidSiteConfig(incoming()) &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidSiteConfig(incoming()) &&
+        isValidId(configId) && configId == 'main' &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'site_title', 'wordmark', 'handwriting', 'scroll_hint',
+          'nav_studio', 'nav_portfolio', 'nav_resume', 'nav_admin',
+          'hero_plate_url', 'hero_cutout_url', 'badge_image_url', 'badge_photo_url',
+          'case_plate_url', 'transition_video_url',
+          'badge_title_line1', 'badge_title_line2', 'badge_year', 'badge_role',
+          'badge_rows', 'resume', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 4. Portfolio Showcase Cases (/portfolio_cases/{caseId})
+    match /portfolio_cases/{caseId} {
+      allow get: if isValidId(caseId) && (existing().isPublished == true || isAdmin());
+      allow list: if resource.data.isPublished == true || isBootstrappedAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(caseId) &&
+        isValidPortfolioCase(incoming()) &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidPortfolioCase(incoming()) &&
+        isValidId(caseId) &&
+        isAdmin() &&
+        incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'order', 'title', 'client', 'category', 'year',
+          'desc_key', 'description', 'video_url', 'external_link',
+          'isPublished', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(caseId) && isAdmin();
+    }
+
+    // 5. Administrators Allowlist (/admins/{adminId})
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && isValidId(adminId) && (
+        request.auth.uid == adminId || isBootstrappedAdmin()
+      );
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(adminId) &&
+        isValidAdminUser(incoming()) &&
+        incoming().createdAt == request.time &&
+        isBootstrappedAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidAdminUser(incoming()) &&
+        isValidId(adminId) &&
+        incoming().createdAt == existing().createdAt &&
+        isBootstrappedAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'role']);
+      allow delete: if isVerifiedUser() && isValidId(adminId) && isBootstrappedAdmin();
+    }
+
+    // 6. Cloud Media Assets & Chunked Binary Storage (/media_assets/{assetId})
+    match /media_assets/{assetId} {
+      allow get: if isValidId(assetId) && (existing().isPublished == true || isAdmin());
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(assetId) &&
+        isValidMediaAsset(incoming()) &&
+        isAdmin();
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(assetId) && isAdmin();
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(assetId) && isValidId(chunkId) && (
+          get(/databases/$(database)/documents/media_assets/$(assetId)).data.isPublished == true ||
+          isAdmin()
+        );
+        allow list: if false;
+        allow create: if isVerifiedUser() &&
+          isValidId(assetId) && isValidId(chunkId) &&
+          isValidMediaChunk(incoming()) &&
+          isAdmin() &&
+          exists(/databases/$(database)/documents/media_assets/$(assetId));
+        allow update: if false;
+        allow delete: if isVerifiedUser() && isValidId(assetId) && isValidId(chunkId) && isAdmin();
+      }
+    }
+  }
+}

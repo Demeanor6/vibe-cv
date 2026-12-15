@@ -1,0 +1,325 @@
+{
+  "entities": {
+    "SiteConfig": {
+      "title": "SiteConfig",
+      "description": "Global site presentation settings, hero visuals, lanyard badge fields, and personal resume profile for the portfolio.",
+      "type": "object",
+      "properties": {
+        "site_title": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "HTML document title."
+        },
+        "wordmark": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Large hero background wordmark text."
+        },
+        "handwriting": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Handwritten subtitle over the wordmark."
+        },
+        "scroll_hint": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Bottom scroll cue label."
+        },
+        "nav_studio": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Primary navigation studio button text."
+        },
+        "nav_portfolio": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Primary navigation portfolio button text."
+        },
+        "nav_resume": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Primary navigation resume button text."
+        },
+        "nav_admin": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Admin label metadata."
+        },
+        "hero_plate_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Hero studio photo URL or local media path."
+        },
+        "hero_cutout_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Foreground cutout image URL or local media path."
+        },
+        "badge_image_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Lanyard badge frame image URL or local media path."
+        },
+        "badge_photo_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Optional custom portrait photo URL for the ID badge."
+        },
+        "case_plate_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Case showcase laptop plate image URL or local media path."
+        },
+        "transition_video_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Hero-to-case transition video URL or local media path."
+        },
+        "badge_title_line1": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Lanyard badge title line 1."
+        },
+        "badge_title_line2": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Lanyard badge title line 2."
+        },
+        "badge_year": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Year stamp printed on the lanyard badge."
+        },
+        "badge_role": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Role line printed on the lanyard badge."
+        },
+        "badge_rows": {
+          "type": "array",
+          "description": "Key-value metadata rows printed on the lanyard badge (max 10 rows)."
+        },
+        "resume": {
+          "type": "object",
+          "description": "Structured personal resume document (profile, contact, experience, education, skills, awards)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": [
+        "site_title",
+        "wordmark",
+        "handwriting",
+        "scroll_hint",
+        "nav_studio",
+        "nav_portfolio",
+        "nav_resume",
+        "nav_admin",
+        "hero_plate_url",
+        "hero_cutout_url",
+        "badge_image_url",
+        "badge_photo_url",
+        "case_plate_url",
+        "transition_video_url",
+        "badge_title_line1",
+        "badge_title_line2",
+        "badge_year",
+        "badge_role",
+        "badge_rows",
+        "resume",
+        "updatedAt"
+      ]
+    },
+    "PortfolioCase": {
+      "title": "PortfolioCase",
+      "description": "A single portfolio project showcased inside the laptop screen.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "description": "Numeric case identifier."
+        },
+        "order": {
+          "type": "integer",
+          "description": "Display sort order."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Ticket heading title."
+        },
+        "client": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Client or studio name."
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Project category."
+        },
+        "year": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Release year."
+        },
+        "desc_key": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Short caption prefix."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600,
+          "description": "One-sentence project summary."
+        },
+        "video_url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Case preview video URL or local media path."
+        },
+        "external_link": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Optional external project link."
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether the case is publicly visible on the portfolio."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": [
+        "id",
+        "order",
+        "title",
+        "client",
+        "category",
+        "year",
+        "desc_key",
+        "description",
+        "video_url",
+        "external_link",
+        "isPublished",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized CMS administrator record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Verified administrator email."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "maxLength": 20,
+          "description": "Administrator role token."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of grant."
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Metadata manifest for a cloud-stored image or video uploaded from the CMS admin panel.",
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Logical media slot category (e.g., hero_plate, transition_video, case_video)."
+        },
+        "filename": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Original or normalized filename."
+        },
+        "contentType": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "MIME type (e.g., image/webp, video/mp4)."
+        },
+        "size": {
+          "type": "integer",
+          "description": "Total byte size of the binary asset (max 25MB)."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Total number of sequential base64 chunk documents under chunks/."
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether the media asset is publicly readable by portfolio visitors."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the asset was uploaded."
+        }
+      },
+      "required": ["category", "filename", "contentType", "size", "chunkCount", "isPublished", "updatedAt"]
+    },
+    "MediaChunk": {
+      "title": "MediaChunk",
+      "description": "Single bounded base64 slice of a cloud media asset (<= 700KB).",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Zero-based sequential chunk index."
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 700000,
+          "description": "Base64-encoded binary slice."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chunk was uploaded."
+        }
+      },
+      "required": ["index", "data", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/site_config/{configId}": {
+      "schema": { "$ref": "#/entities/SiteConfig" },
+      "description": "Singleton site configuration document (main) storing hero, badge, transition, and resume content."
+    },
+    "/portfolio_cases/{caseId}": {
+      "schema": { "$ref": "#/entities/PortfolioCase" },
+      "description": "Ordered collection of portfolio showcase cases displayed inside the laptop stage."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted administrator allowlist documents keyed by Auth UID."
+    },
+    "/media_assets/{assetId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "Cloud-hosted image and video asset manifests referenced via cloud-media://<assetId>."
+    },
+    "/media_assets/{assetId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaChunk" },
+      "description": "Sequential bounded base64 binary chunks for each cloud media asset."
+    }
+  }
+}

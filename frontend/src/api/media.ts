@@ -1,0 +1,518 @@
+import { reactive } from 'vue';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { OperationType, db, handleFirestoreError } from '@/firebase';
+import type { SiteContentPayload } from '@/types/cms';
+
+export const CLOUD_MEDIA_PREFIX = 'cloud-media://';
+
+const MEDIA_COLLECTION = 'media_assets';
+const CHUNKS_SUBCOLLECTION = 'chunks';
+const RAW_CHUNK_BYTES = 450_000; // Base64 length <= 600,000 chars (well within 700,000 rule limit & 1 MiB doc cap)
+const MAX_MEDIA_BYTES = 20 * 1024 * 1024; // 20 MB cap for direct cloud database upload
+const MAX_CHUNK_COUNT = 60;
+
+const IDB_NAME = 'hrw_cloud_media_cache';
+const IDB_VERSION = 1;
+const IDB_STORE = 'assets';
+
+interface CachedAssetRecord {
+  id: string;
+  blob: Blob;
+  contentType: string;
+  cachedAt: number;
+}
+
+const blobUrlCache = reactive<Record<string, string>>({});
+const pendingResolves = new Map<string, Promise<string>>();
+const failedResolves = new Set<string>();
+let idbPromise: Promise<IDBDatabase | null> | null = null;
+
+export function isCloudMediaUrl(url: string | null | undefined): boolean {
+  return typeof url === 'string' && url.startsWith(CLOUD_MEDIA_PREFIX);
+}
+
+export function extractCloudMediaId(url: string): string {
+  return url.slice(CLOUD_MEDIA_PREFIX.length).trim();
+}
+
+function openMediaIdb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  if (idbPromise) return idbPromise;
+
+  idbPromise = new Promise<IDBDatabase | null>((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const database = req.result;
+        if (!database.objectStoreNames.contains(IDB_STORE)) {
+          database.createObjectStore(IDB_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+
+  return idbPromise;
+}
+
+async function readFromIdb(assetId: string): Promise<CachedAssetRecord | null> {
+  try {
+    const database = await openMediaIdb();
+    if (!database) return null;
+    return await new Promise<CachedAssetRecord | null>((resolve) => {
+      const tx = database.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(assetId);
+      req.onsuccess = () => resolve((req.result as CachedAssetRecord | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function writeToIdb(assetId: string, blob: Blob, contentType: string): Promise<void> {
+  try {
+    const database = await openMediaIdb();
+    if (!database) return;
+    await new Promise<void>((resolve) => {
+      const tx = database.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.put({
+        id: assetId,
+        blob,
+        contentType,
+        cachedAt: Date.now(),
+      } satisfies CachedAssetRecord);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IndexedDB quota/privacy mode failures
+  }
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const step = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.length));
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(''));
+}
+
+function base64ToUint8(b64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(b64);
+  const len = binary.length;
+  const out = new Uint8Array(new ArrayBuffer(len));
+  for (let i = 0; i < len; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function inferContentType(file: File): string {
+  if (file.type && file.type.includes('/')) {
+    return file.type.toLowerCase();
+  }
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.mp4') || name.endsWith('.m4v')) return 'video/mp4';
+  if (name.endsWith('.webm')) return 'video/webm';
+  if (name.endsWith('.mov')) return 'video/quicktime';
+  if (name.endsWith('.png')) return 'image/png';
+  if (name.endsWith('.webp')) return 'image/webp';
+  if (name.endsWith('.jpg') || name.endsWith('.jpeg')) return 'image/jpeg';
+  if (name.endsWith('.gif')) return 'image/gif';
+  if (name.endsWith('.svg')) return 'image/svg+xml';
+  return 'application/octet-stream';
+}
+
+function sanitizeCategory(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+  return cleaned || 'media';
+}
+
+function generateAssetId(category: string): string {
+  const prefix = sanitizeCategory(category);
+  const stamp = Date.now().toString(36);
+  const bytes = new Uint8Array(4);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}_${stamp}_${hex}`;
+}
+
+async function optimizeImageFile(
+  file: File,
+  category: string,
+  contentType: string
+): Promise<{ blob: Blob; contentType: string; filename: string }> {
+  // Keep vector SVG and animated GIF untouched
+  if (contentType === 'image/svg+xml' || contentType === 'image/gif') {
+    return { blob: file, contentType, filename: file.name };
+  }
+
+  const maxDim = category === 'badge_photo' ? 960 : 1920;
+  const objectUrl = URL.createObjectURL(file);
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('无法解析该图片文件'));
+      el.src = objectUrl;
+    });
+
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+    if (!srcW || !srcH) {
+      return { blob: file, contentType, filename: file.name };
+    }
+
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+
+    // If image is already compact and within dimensions, keep original
+    if (scale === 1 && file.size <= 350_000) {
+      return { blob: file, contentType, filename: file.name };
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = dstW;
+    canvas.height = dstH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { blob: file, contentType, filename: file.name };
+    }
+
+    // Clear with transparent background so PNG/WebP cutouts retain alpha
+    ctx.clearRect(0, 0, dstW, dstH);
+    ctx.drawImage(img, 0, 0, dstW, dstH);
+
+    const webpBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/webp', 0.86)
+    );
+
+    if (webpBlob && webpBlob.size > 0 && (webpBlob.size < file.size || scale < 1)) {
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
+      return {
+        blob: webpBlob,
+        contentType: 'image/webp',
+        filename: `${baseName}.webp`,
+      };
+    }
+
+    return { blob: file, contentType, filename: file.name };
+  } catch {
+    return { blob: file, contentType, filename: file.name };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function uploadCloudMedia(
+  file: File,
+  category: string,
+  onProgress?: (pct: number) => void
+): Promise<{ url: string; filename: string; size: number; content_type: string }> {
+  const cleanCategory = sanitizeCategory(category);
+  const rawType = inferContentType(file);
+  const isImage = rawType.startsWith('image/');
+  const isVideo = rawType.startsWith('video/');
+
+  if (!isImage && !isVideo) {
+    throw new Error('仅支持上传图片（PNG / JPG / WebP / GIF / SVG）或视频（MP4 / WebM / MOV）文件。');
+  }
+
+  onProgress?.(5);
+
+  let finalBlob: Blob = file;
+  let finalType = rawType;
+  let finalName = file.name || `${cleanCategory}.${isVideo ? 'mp4' : 'webp'}`;
+
+  if (isImage) {
+    const optimized = await optimizeImageFile(file, cleanCategory, rawType);
+    finalBlob = optimized.blob;
+    finalType = optimized.contentType;
+    finalName = optimized.filename;
+    onProgress?.(12);
+  }
+
+  if (finalBlob.size <= 0) {
+    throw new Error('所选文件为空，请重新选择有效素材。');
+  }
+
+  if (finalBlob.size > MAX_MEDIA_BYTES) {
+    const mb = (finalBlob.size / (1024 * 1024)).toFixed(1);
+    throw new Error(
+      `文件体积为 ${mb} MB，超出云数据库单文件直传上限（20 MB）。建议压缩视频码率后上传，或直接填写外部 HTTPS 视频链接。`
+    );
+  }
+
+  const buffer = await finalBlob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkCount = Math.max(1, Math.ceil(bytes.length / RAW_CHUNK_BYTES));
+
+  if (chunkCount > MAX_CHUNK_COUNT) {
+    throw new Error('文件分片数量超出限制，请压缩后再试。');
+  }
+
+  const assetId = generateAssetId(cleanCategory);
+  const safeFilename = finalName.slice(0, 180);
+  const manifestPath = `${MEDIA_COLLECTION}/${assetId}`;
+
+  // 1. Write parent manifest first (required by Firestore security rules Pillar 1 gate)
+  try {
+    await setDoc(doc(db, MEDIA_COLLECTION, assetId), {
+      category: cleanCategory,
+      filename: safeFilename,
+      contentType: finalType.slice(0, 100),
+      size: bytes.length,
+      chunkCount,
+      isPublished: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, manifestPath);
+  }
+
+  onProgress?.(18);
+
+  // 2. Upload chunks with concurrency = 3 for smooth speed & progress feedback
+  let completedChunks = 0;
+  const concurrency = 3;
+  let nextIdx = 0;
+
+  const uploadWorker = async () => {
+    while (nextIdx < chunkCount) {
+      const idx = nextIdx;
+      nextIdx += 1;
+
+      const start = idx * RAW_CHUNK_BYTES;
+      const end = Math.min(start + RAW_CHUNK_BYTES, bytes.length);
+      const b64 = uint8ToBase64(bytes.subarray(start, end));
+      const chunkId = `chunk_${idx}`;
+      const chunkPath = `${MEDIA_COLLECTION}/${assetId}/${CHUNKS_SUBCOLLECTION}/${chunkId}`;
+
+      try {
+        await setDoc(doc(db, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, chunkId), {
+          index: idx,
+          data: b64,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, chunkPath);
+      }
+
+      completedChunks += 1;
+      const pct = 18 + Math.round((completedChunks / chunkCount) * 78);
+      onProgress?.(Math.min(96, pct));
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, chunkCount) }, () => uploadWorker()));
+
+  const cloudUrl = `${CLOUD_MEDIA_PREFIX}${assetId}`;
+  failedResolves.delete(cloudUrl);
+
+  // Immediately cache Blob in memory & IndexedDB so admin preview renders in 0ms
+  const blobUrl = URL.createObjectURL(finalBlob);
+  blobUrlCache[cloudUrl] = blobUrl;
+  void writeToIdb(assetId, finalBlob, finalType);
+
+  onProgress?.(100);
+
+  return {
+    url: cloudUrl,
+    filename: safeFilename,
+    size: bytes.length,
+    content_type: finalType,
+  };
+}
+
+export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): Promise<string> {
+  if (!rawUrl || !rawUrl.trim()) return '';
+  const trimmed = rawUrl.trim();
+  if (!isCloudMediaUrl(trimmed)) return trimmed;
+
+  if (blobUrlCache[trimmed]) {
+    return blobUrlCache[trimmed];
+  }
+
+  const inflight = pendingResolves.get(trimmed);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<string> => {
+    const assetId = extractCloudMediaId(trimmed);
+    if (!assetId) return '';
+
+    // 1. Check local IndexedDB cache first for instant repeat loads
+    const cached = await readFromIdb(assetId);
+    if (cached?.blob) {
+      const objectUrl = URL.createObjectURL(cached.blob);
+      blobUrlCache[trimmed] = objectUrl;
+      return objectUrl;
+    }
+
+    // 2. Fetch manifest and chunk_0 in parallel (halves RTT for single-chunk images!)
+    const manifestPath = `${MEDIA_COLLECTION}/${assetId}`;
+    const firstChunkId = 'chunk_0';
+    const firstChunkPath = `${MEDIA_COLLECTION}/${assetId}/${CHUNKS_SUBCOLLECTION}/${firstChunkId}`;
+
+    let manifestData: Record<string, unknown> | null = null;
+    let firstChunkBytes: Uint8Array<ArrayBuffer> | null = null;
+
+    try {
+      const [manifestSnap, firstChunkSnap] = await Promise.all([
+        getDoc(doc(db, MEDIA_COLLECTION, assetId)),
+        getDoc(doc(db, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, firstChunkId)).catch(
+          () => null
+        ),
+      ]);
+
+      if (!manifestSnap.exists()) {
+        failedResolves.add(trimmed);
+        return '';
+      }
+      manifestData = manifestSnap.data() as Record<string, unknown>;
+
+      if (firstChunkSnap && firstChunkSnap.exists()) {
+        const rawFirst = firstChunkSnap.data() as { data?: unknown };
+        if (typeof rawFirst.data === 'string') {
+          firstChunkBytes = base64ToUint8(rawFirst.data);
+        }
+      }
+    } catch (error) {
+      failedResolves.add(trimmed);
+      try {
+        handleFirestoreError(error, OperationType.GET, manifestPath);
+      } catch {
+        // Logged via handleFirestoreError; return empty gracefully so UI never crashes
+      }
+      return '';
+    }
+
+    const chunkCount = Math.max(0, Math.min(MAX_CHUNK_COUNT, Number(manifestData.chunkCount) || 0));
+    const contentType =
+      typeof manifestData.contentType === 'string' && manifestData.contentType
+        ? manifestData.contentType
+        : 'application/octet-stream';
+
+    if (chunkCount <= 0) {
+      failedResolves.add(trimmed);
+      return '';
+    }
+
+    // 3. Fetch any remaining chunks in parallel batches of 6 (direct getDoc, zero list queries)
+    const parts: Uint8Array<ArrayBuffer>[] = new Array(chunkCount);
+    const missingIndices: number[] = [];
+
+    if (firstChunkBytes) {
+      parts[0] = firstChunkBytes;
+    } else {
+      missingIndices.push(0);
+    }
+    for (let i = 1; i < chunkCount; i += 1) {
+      missingIndices.push(i);
+    }
+
+    const batchSize = 6;
+    try {
+      for (let start = 0; start < missingIndices.length; start += batchSize) {
+        const batchIndices = missingIndices.slice(start, start + batchSize);
+
+        await Promise.all(
+          batchIndices.map(async (idx) => {
+            const chunkId = `chunk_${idx}`;
+            const chunkPath =
+              idx === 0
+                ? firstChunkPath
+                : `${MEDIA_COLLECTION}/${assetId}/${CHUNKS_SUBCOLLECTION}/${chunkId}`;
+            try {
+              const snap = await getDoc(
+                doc(db, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, chunkId)
+              );
+              if (!snap.exists()) {
+                throw new Error(`Missing media chunk ${chunkId}`);
+              }
+              const data = snap.data() as { data?: unknown };
+              if (typeof data.data !== 'string') {
+                throw new Error(`Invalid media chunk ${chunkId}`);
+              }
+              parts[idx] = base64ToUint8(data.data);
+            } catch (error) {
+              handleFirestoreError(error, OperationType.GET, chunkPath);
+            }
+          })
+        );
+      }
+    } catch {
+      failedResolves.add(trimmed);
+      return '';
+    }
+
+    const blob = new Blob(parts, { type: contentType });
+    const objectUrl = URL.createObjectURL(blob);
+    blobUrlCache[trimmed] = objectUrl;
+    void writeToIdb(assetId, blob, contentType);
+    return objectUrl;
+  })();
+
+  pendingResolves.set(trimmed, task);
+  try {
+    return await task;
+  } finally {
+    pendingResolves.delete(trimmed);
+  }
+}
+
+export function getDisplayMediaUrl(rawUrl: string | null | undefined): string {
+  if (!rawUrl || !rawUrl.trim()) return '';
+  const trimmed = rawUrl.trim();
+  if (!isCloudMediaUrl(trimmed)) return trimmed;
+
+  const cached = blobUrlCache[trimmed];
+  if (cached) return cached;
+
+  if (!failedResolves.has(trimmed)) {
+    void ensureDisplayMediaUrl(trimmed);
+  }
+  return '';
+}
+
+export function preloadPayloadMedia(payload: SiteContentPayload): void {
+  const urls = new Set<string>();
+  const cfg = payload.config;
+  if (cfg) {
+    [
+      cfg.hero_plate_url,
+      cfg.hero_cutout_url,
+      cfg.badge_image_url,
+      cfg.badge_photo_url,
+      cfg.case_plate_url,
+      cfg.transition_video_url,
+    ].forEach((u) => {
+      if (isCloudMediaUrl(u)) urls.add(u);
+    });
+  }
+  if (Array.isArray(payload.cases)) {
+    payload.cases.forEach((c) => {
+      if (isCloudMediaUrl(c.video_url)) urls.add(c.video_url);
+    });
+  }
+  urls.forEach((u) => {
+    void ensureDisplayMediaUrl(u);
+  });
+}
