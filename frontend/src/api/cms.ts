@@ -2,9 +2,9 @@ import {
   collection,
   deleteDoc,
   doc,
-  getDoc,
+  getDocFromCache,
   getDocFromServer,
-  getDocs,
+  getDocsFromCache,
   getDocsFromServer,
   query,
   serverTimestamp,
@@ -21,6 +21,7 @@ import {
   getAdminDb,
   handleFirestoreError,
   isAuthorizedAdmin,
+  isOfflineFirestoreError,
   publicDb,
   signInAdminWithGoogle,
   signOutAdminGoogle,
@@ -280,14 +281,20 @@ async function readFirestoreContent(): Promise<{
     where('isPublished', '==', true)
   );
 
-  // Fetch config and portfolio cases in parallel to cut cold-start latency in half
+  const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  // Fetch config and portfolio cases in parallel to cut cold-start latency in half.
+  // When offline or server is unreachable, fall back immediately to Firestore's persistent cache
+  // instead of issuing a second failing network request.
   const [cfgResult, casesResult] = await Promise.all([
-    getDocFromServer(cfgRef)
-      .catch(() => getDoc(cfgRef))
+    (isBrowserOffline
+      ? getDocFromCache(cfgRef)
+      : getDocFromServer(cfgRef).catch(() => getDocFromCache(cfgRef)))
       .then((snap) => ({ ok: true as const, snap }))
       .catch((error) => ({ ok: false as const, error })),
-    getDocsFromServer(casesQuery)
-      .catch(() => getDocs(casesQuery))
+    (isBrowserOffline
+      ? getDocsFromCache(casesQuery)
+      : getDocsFromServer(casesQuery).catch(() => getDocsFromCache(casesQuery)))
       .then((snap) => ({ ok: true as const, snap }))
       .catch((error) => ({ ok: false as const, error })),
   ]);
@@ -299,6 +306,8 @@ async function readFirestoreContent(): Promise<{
       hasConfig = true;
       config = docToSiteConfig(cfgResult.snap.data() as Record<string, unknown>);
     }
+  } else if (isOfflineFirestoreError(cfgResult.error)) {
+    throw cfgResult.error;
   } else {
     handleFirestoreError(cfgResult.error, OperationType.GET, configPath);
   }
@@ -312,6 +321,8 @@ async function readFirestoreContent(): Promise<{
         .map((d) => docToPortfolioCase(d.data() as Record<string, unknown>))
         .sort((a, b) => a.order - b.order || a.id - b.id);
     }
+  } else if (isOfflineFirestoreError(casesResult.error)) {
+    throw casesResult.error;
   } else {
     handleFirestoreError(casesResult.error, OperationType.LIST, CASES_COLLECTION);
   }

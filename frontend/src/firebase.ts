@@ -8,16 +8,61 @@ import {
   type Auth,
   type User,
 } from 'firebase/auth';
-import { doc, getDoc, getFirestore, type Firestore } from 'firebase/firestore';
+import {
+  doc,
+  getDoc,
+  getFirestore,
+  initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  setLogLevel,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const ADMIN_EMAIL = 'huangpridebox@gmail.com';
+
+// Silence noisy @firebase/firestore 10s offline warnings in console when user is offline
+// or behind a restricted network; real errors are still surfaced where appropriate.
+setLogLevel('error');
+
+function createFirestoreInstance(app: FirebaseApp): Firestore {
+  const databaseId = firebaseConfig.firestoreDatabaseId;
+  try {
+    return initializeFirestore(
+      app,
+      {
+        // Force HTTP long-polling so one-shot getDoc/getDocs calls never hang for 10s
+        // on WebChannel streams behind proxies, VPNs, or restrictive firewalls.
+        experimentalForceLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      databaseId
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+          localCache: memoryLocalCache(),
+        },
+        databaseId
+      );
+    } catch {
+      return getFirestore(app, databaseId);
+    }
+  }
+}
 
 // Dedicated unauthenticated Firebase app for public read-only content (site_config, portfolio_cases, media_assets).
 // Because Firebase Auth is NEVER initialized on this app, public reads never depend on
 // securetoken.googleapis.com/v1/token and cannot fail when an admin session expires or idles.
 const publicApp = initializeApp(firebaseConfig, 'public-reader');
-export const publicDb = getFirestore(publicApp, firebaseConfig.firestoreDatabaseId);
+export const publicDb = createFirestoreInstance(publicApp);
 
 // Lazily initialized authenticated app for admin-only operations (/admin).
 // Avoiding eager getAuth() on public visits prevents background token-refresh timers
@@ -35,7 +80,7 @@ function getAdminApp(): FirebaseApp {
 
 export function getAdminDb(): Firestore {
   if (!adminDbInstance) {
-    adminDbInstance = getFirestore(getAdminApp(), firebaseConfig.firestoreDatabaseId);
+    adminDbInstance = createFirestoreInstance(getAdminApp());
   }
   return adminDbInstance;
 }
@@ -74,6 +119,20 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }[];
   };
+}
+
+export function isOfflineFirestoreError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    code === 'unavailable' ||
+    code === 'failed-precondition' ||
+    msg.includes('client is offline') ||
+    msg.includes('Could not reach Cloud Firestore backend') ||
+    msg.includes('Failed to get document from cache') ||
+    msg.includes('network')
+  );
 }
 
 export function handleFirestoreError(

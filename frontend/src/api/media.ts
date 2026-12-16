@@ -1,6 +1,12 @@
 import { reactive } from 'vue';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { OperationType, getAdminDb, handleFirestoreError, publicDb } from '@/firebase';
+import {
+  OperationType,
+  getAdminDb,
+  handleFirestoreError,
+  isOfflineFirestoreError,
+  publicDb,
+} from '@/firebase';
 import type { SiteContentPayload } from '@/types/cms';
 
 export const CLOUD_MEDIA_PREFIX = 'cloud-media://';
@@ -399,10 +405,12 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
       }
     } catch (error) {
       failedResolves.set(trimmed, Date.now());
-      try {
-        handleFirestoreError(error, OperationType.GET, manifestPath);
-      } catch {
-        // Logged via handleFirestoreError; return empty gracefully so UI never crashes
+      if (!isOfflineFirestoreError(error)) {
+        try {
+          handleFirestoreError(error, OperationType.GET, manifestPath);
+        } catch {
+          // Logged via handleFirestoreError; return empty gracefully so UI never crashes
+        }
       }
       return '';
     }
@@ -456,6 +464,9 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
               }
               parts[idx] = base64ToUint8(data.data);
             } catch (error) {
+              if (isOfflineFirestoreError(error)) {
+                throw error;
+              }
               handleFirestoreError(error, OperationType.GET, chunkPath);
             }
           })
