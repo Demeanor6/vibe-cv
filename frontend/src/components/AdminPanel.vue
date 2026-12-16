@@ -110,12 +110,12 @@ function syncDraftsFromPayload(payload: SiteContentPayload) {
 
 async function hydrateFromCloud() {
   try {
-    const latest = await fetchSiteContent({ forceRefresh: true });
+    const latest = await fetchSiteContent({ forceRefresh: true, strict: true });
     emit('updated', latest);
     syncDraftsFromPayload(latest);
     hasHydratedCloud.value = true;
   } catch {
-    // Fallback to current props if Firestore is temporarily unreachable
+    // Fallback to current props if Firestore is temporarily unreachable; never overwrite with defaults
     syncDraftsFromPayload({ config: props.config, cases: props.cases });
   }
 }
@@ -147,6 +147,24 @@ function cancelNewCase() {
   }
 }
 
+function ensureAuthSubscribed() {
+  if (unsubscribeAuth) return;
+  let firstAuthEvent = true;
+  unsubscribeAuth = subscribeAuth((user) => {
+    if (firstAuthEvent) {
+      firstAuthEvent = false;
+      return;
+    }
+    if (!user) {
+      authenticated.value = false;
+      hasHydratedCloud.value = false;
+      adminUsername.value = '';
+    } else if (props.open && !authenticated.value) {
+      void checkSession();
+    }
+  });
+}
+
 watch(
   () => props.open,
   async (isOpen) => {
@@ -154,6 +172,7 @@ watch(
       hasHydratedCloud.value = false;
       return;
     }
+    ensureAuthSubscribed();
     syncDraftsFromPayload({ config: props.config, cases: props.cases });
     await checkSession();
   }
@@ -422,6 +441,13 @@ function handleApiError(err: unknown, fallback: string) {
       // Keep original message
     }
   }
+  if (
+    msg.includes('network-request-failed') ||
+    msg.includes('securetoken') ||
+    msg.includes('Failed to fetch')
+  ) {
+    msg = '网络连接异常，无法刷新登录凭证或连接云端服务，请检查网络后重试。';
+  }
   showToast('err', msg);
 }
 
@@ -500,21 +526,10 @@ function removeAward(idx: number) {
 }
 
 onMounted(() => {
-  let firstAuthEvent = true;
-  unsubscribeAuth = subscribeAuth((user) => {
-    if (firstAuthEvent) {
-      firstAuthEvent = false;
-      if (props.open) void checkSession();
-      return;
-    }
-    if (!user) {
-      authenticated.value = false;
-      hasHydratedCloud.value = false;
-      adminUsername.value = '';
-    } else if (props.open && !authenticated.value) {
-      void checkSession();
-    }
-  });
+  if (props.open) {
+    ensureAuthSubscribed();
+    void checkSession();
+  }
 });
 
 onBeforeUnmount(() => {

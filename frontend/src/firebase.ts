@@ -1,20 +1,51 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   getAuth,
   onAuthStateChanged,
   signInWithPopup,
   signOut,
+  type Auth,
   type User,
 } from 'firebase/auth';
-import { doc, getDoc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { doc, getDoc, getFirestore, type Firestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const ADMIN_EMAIL = 'huangpridebox@gmail.com';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+// Dedicated unauthenticated Firebase app for public read-only content (site_config, portfolio_cases, media_assets).
+// Because Firebase Auth is NEVER initialized on this app, public reads never depend on
+// securetoken.googleapis.com/v1/token and cannot fail when an admin session expires or idles.
+const publicApp = initializeApp(firebaseConfig, 'public-reader');
+export const publicDb = getFirestore(publicApp, firebaseConfig.firestoreDatabaseId);
+
+// Lazily initialized authenticated app for admin-only operations (/admin).
+// Avoiding eager getAuth() on public visits prevents background token-refresh timers
+// from hitting securetoken.googleapis.com/v1/token while the page sits idle.
+let adminApp: FirebaseApp | null = null;
+let adminDbInstance: Firestore | null = null;
+let adminAuthInstance: Auth | null = null;
+
+function getAdminApp(): FirebaseApp {
+  if (!adminApp) {
+    adminApp = initializeApp(firebaseConfig);
+  }
+  return adminApp;
+}
+
+export function getAdminDb(): Firestore {
+  if (!adminDbInstance) {
+    adminDbInstance = getFirestore(getAdminApp(), firebaseConfig.firestoreDatabaseId);
+  }
+  return adminDbInstance;
+}
+
+export function getAdminAuth(): Auth {
+  if (!adminAuthInstance) {
+    adminAuthInstance = getAuth(getAdminApp());
+  }
+  return adminAuthInstance;
+}
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -50,16 +81,17 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const currentUser = adminAuthInstance?.currentUser ?? null;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: currentUser?.uid,
+      email: currentUser?.email,
+      emailVerified: currentUser?.emailVerified,
+      isAnonymous: currentUser?.isAnonymous,
+      tenantId: currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -71,30 +103,35 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+export function waitForAuthReady(timeoutMs = 5000): Promise<User | null> {
+  const auth = getAdminAuth();
+  if (auth.currentUser) {
+    return Promise.resolve(auth.currentUser);
   }
-}
-
-if (typeof window !== 'undefined') {
-  window.setTimeout(() => {
-    void testConnection();
-  }, 1200);
-} else {
-  void testConnection();
-}
-
-export function waitForAuthReady(): Promise<User | null> {
   return new Promise((resolve) => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
+    let settled = false;
+    let timer: number | null = null;
+    let unsubscribe = () => {};
+
+    const finish = (user: User | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(timer);
+      }
       unsubscribe();
       resolve(user);
-    });
+    };
+
+    if (typeof window !== 'undefined' && timeoutMs > 0) {
+      timer = window.setTimeout(() => finish(auth.currentUser), timeoutMs);
+    }
+
+    unsubscribe = onAuthStateChanged(
+      auth,
+      (user) => finish(user),
+      () => finish(auth.currentUser)
+    );
   });
 }
 
@@ -104,7 +141,7 @@ export async function isAuthorizedAdmin(user: User | null): Promise<boolean> {
     return true;
   }
   try {
-    const snap = await getDoc(doc(db, 'admins', user.uid));
+    const snap = await getDoc(doc(getAdminDb(), 'admins', user.uid));
     return snap.exists() && snap.data()?.role === 'admin';
   } catch {
     return false;
@@ -112,6 +149,7 @@ export async function isAuthorizedAdmin(user: User | null): Promise<boolean> {
 }
 
 export async function signInAdminWithGoogle(): Promise<User> {
+  const auth = getAdminAuth();
   const result = await signInWithPopup(auth, googleProvider);
   const user = result.user;
   const allowed = await isAuthorizedAdmin(user);
@@ -125,9 +163,11 @@ export async function signInAdminWithGoogle(): Promise<User> {
 }
 
 export async function signOutAdminGoogle(): Promise<void> {
-  await signOut(auth);
+  if (!adminAuthInstance) return;
+  await signOut(adminAuthInstance);
 }
 
 export function subscribeAuth(cb: (user: User | null) => void): () => void {
+  const auth = getAdminAuth();
   return onAuthStateChanged(auth, cb);
 }

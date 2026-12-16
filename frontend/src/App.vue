@@ -26,8 +26,10 @@ const EASE_IN = 'cubic-bezier(.5,0,.75,0)';
 const EASE_GLIDE = 'cubic-bezier(.65,0,.35,1)';
 
 // Start cloud prefetch immediately before component mount
-const initialCloudPrefetch = prefetchSiteContent();
 const cachedCloudBoot = readCachedSiteContent();
+const initialCloudPrefetch = cachedCloudBoot
+  ? fetchSiteContent({ forceRefresh: true, strict: true })
+  : prefetchSiteContent();
 if (cachedCloudBoot) {
   preloadPayloadMedia(cachedCloudBoot);
   if (typeof document !== 'undefined' && cachedCloudBoot.config.site_title) {
@@ -47,6 +49,7 @@ const cases = ref<PortfolioCase[]>(
     : JSON.parse(JSON.stringify(DEFAULT_CASES))
 );
 const hasResolvedData = ref(Boolean(cachedCloudBoot));
+const hasLoadedCloudData = ref(false);
 const contentReady = ref(false);
 
 const mode = ref<Mode>('hero');
@@ -1344,6 +1347,18 @@ async function loadTransitionBlob(srcUrl: string) {
   }
 }
 
+function onNetworkOnline() {
+  if (hasLoadedCloudData.value) return;
+  void fetchSiteContent({ forceRefresh: true, strict: true })
+    .then((payload) => {
+      hasLoadedCloudData.value = true;
+      return applyContentPayload(payload);
+    })
+    .catch(() => {
+      // Still offline or unreachable; keep current displayed content untouched
+    });
+}
+
 onMounted(async () => {
   if (window.location.pathname === '/admin' || window.location.hash === '#admin') {
     adminOpen.value = true;
@@ -1358,6 +1373,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('resize', onResize);
   window.addEventListener('hashchange', onHashChange);
+  window.addEventListener('online', onNetworkOnline);
 
   failsafeTimer = window.setTimeout(() => {
     hasResolvedData.value = true;
@@ -1368,13 +1384,6 @@ onMounted(async () => {
     });
   }, 5500);
 
-  const contentSync = initialCloudPrefetch
-    .catch(() => fetchSiteContent())
-    .then((payload) => applyContentPayload(payload))
-    .catch(() => {
-      hasResolvedData.value = true;
-    });
-
   if (cachedCloudBoot) {
     // Repeat visit: cached cloud data is already active — resolve IndexedDB blobs (~15ms) and reveal immediately
     await Promise.race([ensureHeroVisualsReady(siteConfig.value), wait(450)]);
@@ -1383,10 +1392,29 @@ onMounted(async () => {
     place('hero');
     loadTransitionBlob(siteConfig.value.transition_video_url);
 
-    // Let background Firestore sync refresh silently if content changed
-    void contentSync;
+    // Refresh silently from cloud in background; strict mode ensures network errors NEVER overwrite with defaults
+    void initialCloudPrefetch
+      .then((payload) => {
+        hasLoadedCloudData.value = true;
+        return applyContentPayload(payload);
+      })
+      .catch(() => {
+        // Keep cached cloud content untouched when network is temporarily unavailable
+      });
   } else {
     // Brand-new visit: wait cleanly for Firestore + hero image before revealing so default data never flashes
+    const contentSync = initialCloudPrefetch
+      .catch(() => fetchSiteContent())
+      .then((payload) => {
+        if (readCachedSiteContent()) {
+          hasLoadedCloudData.value = true;
+        }
+        return applyContentPayload(payload);
+      })
+      .catch(() => {
+        hasResolvedData.value = true;
+      });
+
     await Promise.race([contentSync, wait(4000)]);
     hasResolvedData.value = true;
     await Promise.race([ensureHeroVisualsReady(siteConfig.value), wait(2200)]);
@@ -1427,6 +1455,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('resize', onResize);
   window.removeEventListener('hashchange', onHashChange);
+  window.removeEventListener('online', onNetworkOnline);
   document.body.classList.remove('is-case', 'busy');
 });
 </script>

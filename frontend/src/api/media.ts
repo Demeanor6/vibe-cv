@@ -1,6 +1,6 @@
 import { reactive } from 'vue';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { OperationType, db, handleFirestoreError } from '@/firebase';
+import { OperationType, getAdminDb, handleFirestoreError, publicDb } from '@/firebase';
 import type { SiteContentPayload } from '@/types/cms';
 
 export const CLOUD_MEDIA_PREFIX = 'cloud-media://';
@@ -24,7 +24,8 @@ interface CachedAssetRecord {
 
 const blobUrlCache = reactive<Record<string, string>>({});
 const pendingResolves = new Map<string, Promise<string>>();
-const failedResolves = new Set<string>();
+const failedResolves = new Map<string, number>();
+const FAILED_RETRY_COOLDOWN_MS = 15_000;
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 
 export function isCloudMediaUrl(url: string | null | undefined): boolean {
@@ -273,9 +274,11 @@ export async function uploadCloudMedia(
   const safeFilename = finalName.slice(0, 180);
   const manifestPath = `${MEDIA_COLLECTION}/${assetId}`;
 
+  const adminDb = getAdminDb();
+
   // 1. Write parent manifest first (required by Firestore security rules Pillar 1 gate)
   try {
-    await setDoc(doc(db, MEDIA_COLLECTION, assetId), {
+    await setDoc(doc(adminDb, MEDIA_COLLECTION, assetId), {
       category: cleanCategory,
       filename: safeFilename,
       contentType: finalType.slice(0, 100),
@@ -307,7 +310,7 @@ export async function uploadCloudMedia(
       const chunkPath = `${MEDIA_COLLECTION}/${assetId}/${CHUNKS_SUBCOLLECTION}/${chunkId}`;
 
       try {
-        await setDoc(doc(db, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, chunkId), {
+        await setDoc(doc(adminDb, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, chunkId), {
           index: idx,
           data: b64,
           updatedAt: serverTimestamp(),
@@ -376,14 +379,14 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
 
     try {
       const [manifestSnap, firstChunkSnap] = await Promise.all([
-        getDoc(doc(db, MEDIA_COLLECTION, assetId)),
-        getDoc(doc(db, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, firstChunkId)).catch(
+        getDoc(doc(publicDb, MEDIA_COLLECTION, assetId)),
+        getDoc(doc(publicDb, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, firstChunkId)).catch(
           () => null
         ),
       ]);
 
       if (!manifestSnap.exists()) {
-        failedResolves.add(trimmed);
+        failedResolves.set(trimmed, Date.now());
         return '';
       }
       manifestData = manifestSnap.data() as Record<string, unknown>;
@@ -395,7 +398,7 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
         }
       }
     } catch (error) {
-      failedResolves.add(trimmed);
+      failedResolves.set(trimmed, Date.now());
       try {
         handleFirestoreError(error, OperationType.GET, manifestPath);
       } catch {
@@ -411,7 +414,7 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
         : 'application/octet-stream';
 
     if (chunkCount <= 0) {
-      failedResolves.add(trimmed);
+      failedResolves.set(trimmed, Date.now());
       return '';
     }
 
@@ -442,7 +445,7 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
                 : `${MEDIA_COLLECTION}/${assetId}/${CHUNKS_SUBCOLLECTION}/${chunkId}`;
             try {
               const snap = await getDoc(
-                doc(db, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, chunkId)
+                doc(publicDb, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, chunkId)
               );
               if (!snap.exists()) {
                 throw new Error(`Missing media chunk ${chunkId}`);
@@ -459,10 +462,11 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
         );
       }
     } catch {
-      failedResolves.add(trimmed);
+      failedResolves.set(trimmed, Date.now());
       return '';
     }
 
+    failedResolves.delete(trimmed);
     const blob = new Blob(parts, { type: contentType });
     const objectUrl = URL.createObjectURL(blob);
     blobUrlCache[trimmed] = objectUrl;
@@ -486,7 +490,8 @@ export function getDisplayMediaUrl(rawUrl: string | null | undefined): string {
   const cached = blobUrlCache[trimmed];
   if (cached) return cached;
 
-  if (!failedResolves.has(trimmed)) {
+  const failedAt = failedResolves.get(trimmed);
+  if (failedAt === undefined || Date.now() - failedAt > FAILED_RETRY_COOLDOWN_MS) {
     void ensureDisplayMediaUrl(trimmed);
   }
   return '';

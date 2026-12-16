@@ -17,10 +17,11 @@ import {
 import { DEFAULT_CASES, DEFAULT_CONFIG } from '@/data/cases';
 import {
   OperationType,
-  auth,
-  db,
+  getAdminAuth,
+  getAdminDb,
   handleFirestoreError,
   isAuthorizedAdmin,
+  publicDb,
   signInAdminWithGoogle,
   signOutAdminGoogle,
   waitForAuthReady,
@@ -273,9 +274,9 @@ async function readFirestoreContent(): Promise<{
   cases: PortfolioCase[];
 }> {
   const configPath = `${SITE_CONFIG_COLLECTION}/${SITE_CONFIG_DOC_ID}`;
-  const cfgRef = doc(db, SITE_CONFIG_COLLECTION, SITE_CONFIG_DOC_ID);
+  const cfgRef = doc(publicDb, SITE_CONFIG_COLLECTION, SITE_CONFIG_DOC_ID);
   const casesQuery = query(
-    collection(db, CASES_COLLECTION),
+    collection(publicDb, CASES_COLLECTION),
     where('isPublished', '==', true)
   );
 
@@ -341,10 +342,11 @@ async function ensureCloudSeeded(): Promise<void> {
     // Use built-in defaults
   }
 
-  const batch = writeBatch(db);
+  const adminDb = getAdminDb();
+  const batch = writeBatch(adminDb);
   if (!current.hasConfig) {
     const sanitizedCfg = buildSanitizedConfigDoc(seedConfig, DEFAULT_CONFIG);
-    batch.set(doc(db, SITE_CONFIG_COLLECTION, SITE_CONFIG_DOC_ID), {
+    batch.set(doc(adminDb, SITE_CONFIG_COLLECTION, SITE_CONFIG_DOC_ID), {
       ...sanitizedCfg,
       updatedAt: serverTimestamp(),
     });
@@ -363,7 +365,7 @@ async function ensureCloudSeeded(): Promise<void> {
         video_url: c.video_url,
         external_link: c.external_link || '',
       });
-      batch.set(doc(db, CASES_COLLECTION, caseDocId(payload.id)), payload);
+      batch.set(doc(adminDb, CASES_COLLECTION, caseDocId(payload.id)), payload);
     });
   }
   try {
@@ -374,7 +376,7 @@ async function ensureCloudSeeded(): Promise<void> {
 }
 
 async function assertAdminAuth(): Promise<void> {
-  const user = auth.currentUser ?? (await waitForAuthReady());
+  const user = getAdminAuth().currentUser ?? (await waitForAuthReady());
   const allowed = await isAuthorizedAdmin(user);
   if (!allowed) {
     const err = new Error('未授权访问，请先使用管理员 Google 账号登录后台。') as Error & {
@@ -405,7 +407,10 @@ export function setStoredToken(token: string): void {
   }
 }
 
-async function fetchSiteContentInternal(): Promise<SiteContentPayload> {
+async function fetchSiteContentInternal(options?: {
+  strict?: boolean;
+}): Promise<SiteContentPayload> {
+  let cloudError: unknown = null;
   try {
     const cloud = await readFirestoreContent();
     if (cloud.hasConfig || cloud.hasCases) {
@@ -414,16 +419,33 @@ async function fetchSiteContentInternal(): Promise<SiteContentPayload> {
       preloadPayloadMedia(payload);
       return payload;
     }
-  } catch {
-    // Fall back to local API / defaults if Firestore is temporarily unreachable
+  } catch (err) {
+    cloudError = err;
+    // Fall back to local cache / local API / defaults if Firestore is temporarily unreachable
+  }
+
+  if (options?.strict) {
+    throw cloudError instanceof Error
+      ? cloudError
+      : new Error('云端内容暂时无法获取，已保留当前页面内容。');
+  }
+
+  // Always prefer last known good cloud data cached in localStorage over stale local defaults
+  const cached = readCachedSiteContent();
+  if (cached) {
+    preloadPayloadMedia(cached);
+    return cached;
   }
 
   try {
     const res = await fetch('/api/content/');
-    if (res.ok) {
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('application/json')) {
       const payload = (await res.json()) as SiteContentPayload;
-      preloadPayloadMedia(payload);
-      return payload;
+      if (payload?.config && Array.isArray(payload.cases) && payload.cases.length > 0) {
+        preloadPayloadMedia(payload);
+        return payload;
+      }
     }
   } catch {
     // Fall back to built-in defaults
@@ -446,11 +468,12 @@ export function prefetchSiteContent(): Promise<SiteContentPayload> {
 
 export async function fetchSiteContent(options?: {
   forceRefresh?: boolean;
+  strict?: boolean;
 }): Promise<SiteContentPayload> {
-  if (!options?.forceRefresh && bootFetchPromise) {
+  if (!options?.forceRefresh && !options?.strict && bootFetchPromise) {
     return bootFetchPromise;
   }
-  return fetchSiteContentInternal();
+  return fetchSiteContentInternal({ strict: options?.strict });
 }
 
 export async function loginAdminWithGoogle(): Promise<{
@@ -477,7 +500,7 @@ export async function verifyAdmin(): Promise<{
   authenticated: boolean;
   user: { username: string; email: string; is_superuser: boolean };
 }> {
-  const user = auth.currentUser ?? (await waitForAuthReady());
+  const user = getAdminAuth().currentUser ?? (await waitForAuthReady());
   const allowed = await isAuthorizedAdmin(user);
   if (!allowed || !user) {
     return {
@@ -504,7 +527,7 @@ export async function saveSiteConfig(patch: Partial<SiteConfig>): Promise<SiteCo
   const targetPath = `${SITE_CONFIG_COLLECTION}/${SITE_CONFIG_DOC_ID}`;
 
   try {
-    await setDoc(doc(db, SITE_CONFIG_COLLECTION, SITE_CONFIG_DOC_ID), {
+    await setDoc(doc(getAdminDb(), SITE_CONFIG_COLLECTION, SITE_CONFIG_DOC_ID), {
       ...sanitized,
       updatedAt: serverTimestamp(),
     });
@@ -545,7 +568,7 @@ export async function createPortfolioCase(
   const docId = caseDocId(newId);
 
   try {
-    await setDoc(doc(db, CASES_COLLECTION, docId), docData);
+    await setDoc(doc(getAdminDb(), CASES_COLLECTION, docId), docData);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `${CASES_COLLECTION}/${docId}`);
   }
@@ -584,7 +607,7 @@ export async function updatePortfolioCase(
   const docId = caseDocId(id);
 
   try {
-    await updateDoc(doc(db, CASES_COLLECTION, docId), {
+    await updateDoc(doc(getAdminDb(), CASES_COLLECTION, docId), {
       order: docData.order,
       title: docData.title,
       client: docData.client,
@@ -618,7 +641,7 @@ export async function deletePortfolioCase(id: number): Promise<SiteContentPayloa
 
   const docId = caseDocId(id);
   try {
-    await deleteDoc(doc(db, CASES_COLLECTION, docId));
+    await deleteDoc(doc(getAdminDb(), CASES_COLLECTION, docId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `${CASES_COLLECTION}/${docId}`);
   }
@@ -633,9 +656,10 @@ export async function reorderPortfolioCases(ids: number[]): Promise<SiteContentP
   await assertAdminAuth();
   await ensureCloudSeeded();
 
-  const batch = writeBatch(db);
+  const adminDb = getAdminDb();
+  const batch = writeBatch(adminDb);
   ids.forEach((cid, idx) => {
-    batch.update(doc(db, CASES_COLLECTION, caseDocId(cid)), {
+    batch.update(doc(adminDb, CASES_COLLECTION, caseDocId(cid)), {
       order: idx + 1,
       updatedAt: serverTimestamp(),
     });
@@ -657,17 +681,18 @@ export async function resetSiteDefaults(): Promise<SiteContentPayload> {
   await assertAdminAuth();
 
   const current = await readFirestoreContent();
-  const batch = writeBatch(db);
+  const adminDb = getAdminDb();
+  const batch = writeBatch(adminDb);
 
   const sanitizedCfg = buildSanitizedConfigDoc(DEFAULT_CONFIG, DEFAULT_CONFIG);
-  batch.set(doc(db, SITE_CONFIG_COLLECTION, SITE_CONFIG_DOC_ID), {
+  batch.set(doc(adminDb, SITE_CONFIG_COLLECTION, SITE_CONFIG_DOC_ID), {
     ...sanitizedCfg,
     updatedAt: serverTimestamp(),
   });
 
   // Delete all existing cloud case docs
   for (const existing of current.cases) {
-    batch.delete(doc(db, CASES_COLLECTION, caseDocId(existing.id)));
+    batch.delete(doc(adminDb, CASES_COLLECTION, caseDocId(existing.id)));
   }
 
   // Re-create default cases
@@ -684,7 +709,7 @@ export async function resetSiteDefaults(): Promise<SiteContentPayload> {
       video_url: item.video_url,
       external_link: item.external_link || '',
     });
-    batch.set(doc(db, CASES_COLLECTION, caseDocId(item.id)), docData);
+    batch.set(doc(adminDb, CASES_COLLECTION, caseDocId(item.id)), docData);
   }
 
   try {
