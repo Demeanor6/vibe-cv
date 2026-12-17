@@ -4,12 +4,15 @@ import {
   createPortfolioCase,
   deletePortfolioCase,
   fetchSiteContent,
+  fetchSiteOnlineStatus,
   loginAdminWithGoogle,
   logoutAdmin,
   removeResumePdfFile,
   reorderPortfolioCases,
   resetSiteDefaults,
   saveSiteConfig,
+  setSiteOfflineStatus,
+  siteOfflineRef,
   uploadMediaFile,
   uploadResumePdfFile,
   verifyAdmin,
@@ -56,6 +59,8 @@ const confirmReset = ref(false);
 const confirmDeleteId = ref<number | null>(null);
 const resumePdfMeta = resumePdfMetaRef;
 const deletingResumePdf = ref(false);
+const siteOffline = siteOfflineRef;
+const togglingSiteStatus = ref(false);
 
 // Editable clones
 const draftConfig = ref<SiteConfig>(cloneConfig(props.config));
@@ -119,6 +124,7 @@ function syncDraftsFromPayload(payload: SiteContentPayload) {
 
 async function hydrateFromCloud() {
   void fetchResumePdfMeta();
+  void fetchSiteOnlineStatus();
   try {
     const latest = await fetchSiteContent({ forceRefresh: true, strict: true });
     emit('updated', latest);
@@ -465,6 +471,25 @@ async function handlePreviewResumePdf() {
   }
 }
 
+async function handleToggleSiteStatus() {
+  if (togglingSiteStatus.value) return;
+  togglingSiteStatus.value = true;
+  const targetOffline = !siteOffline.value;
+  try {
+    await setSiteOfflineStatus(targetOffline);
+    showToast(
+      'ok',
+      targetOffline
+        ? '网站已下线：前台访客将看到维护提示页，后台 /admin 仍可正常访问'
+        : '网站已恢复上线：前台访客现在可正常浏览'
+    );
+  } catch (err) {
+    handleApiError(err, targetOffline ? '下线失败' : '恢复上线失败');
+  } finally {
+    togglingSiteStatus.value = false;
+  }
+}
+
 async function handleResetDefaults() {
   saving.value = true;
   try {
@@ -737,6 +762,25 @@ onBeforeUnmount(() => {
             <span class="adm-crumb-cur">{{ tabMeta.label }}</span>
           </div>
           <div class="adm-top-right">
+            <button
+              type="button"
+              class="adm-status-toggle"
+              :class="siteOffline ? 'is-offline' : 'is-online'"
+              :disabled="togglingSiteStatus"
+              :title="siteOffline ? '当前已下线，点击恢复上线' : '当前已上线，点击下线网站'"
+              @click="handleToggleSiteStatus"
+            >
+              <span class="adm-status-dot" aria-hidden="true" />
+              <span>
+                {{
+                  togglingSiteStatus
+                    ? '切换中…'
+                    : siteOffline
+                      ? '已下线 · 点击上线'
+                      : '已上线 · 点击下线'
+                }}
+              </span>
+            </button>
             <button type="button" class="adm-btn-outline" @click="emit('close')">
               返回网站预览
             </button>
@@ -2174,6 +2218,54 @@ onBeforeUnmount(() => {
   background: #fafcfb;
   font-size: 12.5px;
   color: #66786f;
+}
+
+.adm-status-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.adm-status-toggle:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.adm-status-toggle.is-online {
+  background: #eaf6ef;
+  color: #11402c;
+  border: 1px solid #b8dcc7;
+}
+
+.adm-status-toggle.is-online:hover:not(:disabled) {
+  background: #dcf0e4;
+  border-color: #93caa9;
+}
+
+.adm-status-toggle.is-offline {
+  background: #fff3eb;
+  color: #a33a12;
+  border: 1px solid #f0c2a8;
+}
+
+.adm-status-toggle.is-offline:hover:not(:disabled) {
+  background: #ffe6d6;
+  border-color: #e4a380;
+}
+
+.adm-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .adm-img-box {

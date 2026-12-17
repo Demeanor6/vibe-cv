@@ -1,3 +1,4 @@
+import { ref } from 'vue';
 import {
   collection,
   deleteDoc,
@@ -49,8 +50,40 @@ import type {
 const SITE_CONFIG_COLLECTION = 'site_config';
 const SITE_CONFIG_DOC_ID = 'main';
 const CASES_COLLECTION = 'portfolio_cases';
+const MEDIA_COLLECTION = 'media_assets';
+const SITE_OFFLINE_DOC_ID = 'site_offline_marker';
 const TOKEN_STORAGE_KEY = 'hrw_cv_admin_token';
 const CONTENT_CACHE_KEY = 'hrw_cv_cloud_cache_v1';
+const SITE_STATUS_CACHE_KEY = 'hrw_cv_site_status_v1';
+const DEFAULT_OFFLINE_MESSAGE = '网站正在更新维护中，暂未对外开放。';
+
+function readCachedSiteStatus(): { offline: boolean; message: string } {
+  if (typeof window === 'undefined') return { offline: false, message: '' };
+  try {
+    const raw = window.localStorage.getItem(SITE_STATUS_CACHE_KEY);
+    if (!raw) return { offline: false, message: '' };
+    const parsed = JSON.parse(raw) as { offline?: unknown; message?: unknown };
+    return {
+      offline: Boolean(parsed?.offline),
+      message: typeof parsed?.message === 'string' ? parsed.message : '',
+    };
+  } catch {
+    return { offline: false, message: '' };
+  }
+}
+
+function writeCachedSiteStatus(offline: boolean, message: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SITE_STATUS_CACHE_KEY, JSON.stringify({ offline, message }));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const initialSiteStatus = readCachedSiteStatus();
+export const siteOfflineRef = ref<boolean>(initialSiteStatus.offline);
+export const siteOfflineMessageRef = ref<string>(initialSiteStatus.message);
 
 let bootFetchPromise: Promise<SiteContentPayload> | null = null;
 
@@ -761,4 +794,90 @@ export async function uploadResumePdfFile(
 export async function removeResumePdfFile(): Promise<void> {
   await assertAdminAuth();
   return deleteResumePdf();
+}
+
+export async function fetchSiteOnlineStatus(): Promise<{ offline: boolean; message: string }> {
+  const markerRef = doc(publicDb, MEDIA_COLLECTION, SITE_OFFLINE_DOC_ID);
+  const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  try {
+    const snap = isBrowserOffline
+      ? await getDocFromCache(markerRef)
+      : await getDocFromServer(markerRef).catch((err) => {
+          if (isOfflineFirestoreError(err)) {
+            return getDocFromCache(markerRef);
+          }
+          throw err;
+        });
+
+    if (snap.exists()) {
+      const data = snap.data() as { filename?: unknown };
+      const msg =
+        typeof data.filename === 'string' && data.filename.trim()
+          ? data.filename.trim()
+          : DEFAULT_OFFLINE_MESSAGE;
+      siteOfflineRef.value = true;
+      siteOfflineMessageRef.value = msg;
+      writeCachedSiteStatus(true, msg);
+      return { offline: true, message: msg };
+    }
+
+    siteOfflineRef.value = false;
+    siteOfflineMessageRef.value = '';
+    writeCachedSiteStatus(false, '');
+    return { offline: false, message: '' };
+  } catch (err) {
+    if (isOfflineFirestoreError(err)) {
+      // Network is unavailable; preserve last known status from cache
+      return { offline: siteOfflineRef.value, message: siteOfflineMessageRef.value };
+    }
+    // Non-existent marker triggers permission-denied under existing().isPublished == true -> site is online
+    siteOfflineRef.value = false;
+    siteOfflineMessageRef.value = '';
+    writeCachedSiteStatus(false, '');
+    return { offline: false, message: '' };
+  }
+}
+
+export async function setSiteOfflineStatus(
+  offline: boolean,
+  message = DEFAULT_OFFLINE_MESSAGE
+): Promise<{ offline: boolean; message: string }> {
+  await assertAdminAuth();
+  const adminDb = getAdminDb();
+  const markerRef = doc(adminDb, MEDIA_COLLECTION, SITE_OFFLINE_DOC_ID);
+  const markerPath = `${MEDIA_COLLECTION}/${SITE_OFFLINE_DOC_ID}`;
+
+  if (offline) {
+    const safeMsg = clampStr(message.trim() || DEFAULT_OFFLINE_MESSAGE, 180, DEFAULT_OFFLINE_MESSAGE);
+    // Delete any existing marker first since media_assets rules disallow update
+    await deleteDoc(markerRef).catch(() => {});
+    try {
+      await setDoc(markerRef, {
+        category: 'site_status',
+        filename: safeMsg,
+        contentType: 'text/plain',
+        size: 1,
+        chunkCount: 1,
+        isPublished: true,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, markerPath);
+    }
+    siteOfflineRef.value = true;
+    siteOfflineMessageRef.value = safeMsg;
+    writeCachedSiteStatus(true, safeMsg);
+    return { offline: true, message: safeMsg };
+  }
+
+  try {
+    await deleteDoc(markerRef);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, markerPath);
+  }
+  siteOfflineRef.value = false;
+  siteOfflineMessageRef.value = '';
+  writeCachedSiteStatus(false, '');
+  return { offline: false, message: '' };
 }
