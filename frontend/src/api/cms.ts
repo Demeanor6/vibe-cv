@@ -27,7 +27,13 @@ import {
   signOutAdminGoogle,
   waitForAuthReady,
 } from '@/firebase';
-import { preloadPayloadMedia, uploadCloudMedia } from '@/api/media';
+import {
+  deleteResumePdf,
+  preloadPayloadMedia,
+  uploadCloudMedia,
+  uploadResumePdf,
+  type ResumePdfMeta,
+} from '@/api/media';
 import type {
   BadgeRow,
   PortfolioCase,
@@ -742,4 +748,17 @@ export async function uploadMediaFile(
 ): Promise<{ url: string; filename: string; size: number; content_type: string }> {
   await assertAdminAuth();
   return uploadCloudMedia(file, category, onProgress);
+}
+
+export async function uploadResumePdfFile(
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<ResumePdfMeta> {
+  await assertAdminAuth();
+  return uploadResumePdf(file, onProgress);
+}
+
+export async function removeResumePdfFile(): Promise<void> {
+  await assertAdminAuth();
+  return deleteResumePdf();
 }

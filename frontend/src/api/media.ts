@@ -1,5 +1,14 @@
-import { reactive } from 'vue';
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { reactive, ref } from 'vue';
+import {
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromCache,
+  getDocFromServer,
+  serverTimestamp,
+  setDoc,
+  type Timestamp,
+} from 'firebase/firestore';
 import {
   OperationType,
   getAdminDb,
@@ -10,6 +19,17 @@ import {
 import type { SiteContentPayload } from '@/types/cms';
 
 export const CLOUD_MEDIA_PREFIX = 'cloud-media://';
+export const RESUME_PDF_ASSET_ID = 'resume_pdf_current';
+export const RESUME_PDF_CLOUD_URL = `${CLOUD_MEDIA_PREFIX}${RESUME_PDF_ASSET_ID}`;
+
+export interface ResumePdfMeta {
+  filename: string;
+  size: number;
+  updatedAt: string | null;
+}
+
+export const resumePdfMetaRef = ref<ResumePdfMeta | null>(null);
+export const resumePdfCheckedRef = ref(false);
 
 const MEDIA_COLLECTION = 'media_assets';
 const CHUNKS_SUBCOLLECTION = 'chunks';
@@ -103,6 +123,22 @@ async function writeToIdb(assetId: string, blob: Blob, contentType: string): Pro
     });
   } catch {
     // Ignore IndexedDB quota/privacy mode failures
+  }
+}
+
+async function deleteFromIdb(assetId: string): Promise<void> {
+  try {
+    const database = await openMediaIdb();
+    if (!database) return;
+    await new Promise<void>((resolve) => {
+      const tx = database.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      store.delete(assetId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IndexedDB errors
   }
 }
 
@@ -593,4 +629,226 @@ export function preloadPayloadMedia(payload: SiteContentPayload): void {
       await ensureDisplayMediaUrl(u).catch(() => '');
     }
   })();
+}
+
+function parseResumePdfMeta(raw: Record<string, unknown>): ResumePdfMeta | null {
+  const filename = typeof raw.filename === 'string' && raw.filename.trim() ? raw.filename.trim() : '';
+  const size = Number(raw.size) || 0;
+  if (!filename || size <= 0) return null;
+
+  let updatedAt: string | null = null;
+  const ts = raw.updatedAt as Timestamp | string | undefined;
+  if (ts && typeof ts === 'object' && 'toDate' in ts && typeof ts.toDate === 'function') {
+    updatedAt = ts.toDate().toISOString();
+  } else if (typeof ts === 'string') {
+    updatedAt = ts;
+  }
+
+  return { filename, size, updatedAt };
+}
+
+export async function fetchResumePdfMeta(): Promise<ResumePdfMeta | null> {
+  const refDoc = doc(publicDb, MEDIA_COLLECTION, RESUME_PDF_ASSET_ID);
+  const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  try {
+    const snap = isBrowserOffline
+      ? await getDocFromCache(refDoc)
+      : await getDocFromServer(refDoc).catch(() => getDocFromCache(refDoc));
+    if (!snap.exists()) {
+      resumePdfMetaRef.value = null;
+      resumePdfCheckedRef.value = true;
+      return null;
+    }
+    const meta = parseResumePdfMeta(snap.data() as Record<string, unknown>);
+    resumePdfMetaRef.value = meta;
+    resumePdfCheckedRef.value = true;
+    return meta;
+  } catch {
+    // Non-existent doc triggers permission-denied under existing().isPublished == true; treat as no PDF uploaded
+    resumePdfMetaRef.value = null;
+    resumePdfCheckedRef.value = true;
+    return null;
+  }
+}
+
+async function clearExistingResumePdfDocs(): Promise<void> {
+  const adminDb = getAdminDb();
+  const manifestRef = doc(adminDb, MEDIA_COLLECTION, RESUME_PDF_ASSET_ID);
+  let oldChunkCount = 0;
+
+  try {
+    const existingSnap = await getDoc(manifestRef);
+    if (existingSnap.exists()) {
+      const data = existingSnap.data() as { chunkCount?: unknown };
+      oldChunkCount = Math.max(0, Math.min(MAX_CHUNK_COUNT, Number(data.chunkCount) || 0));
+    } else {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  // Delete child chunks first, then parent manifest
+  const indices = Array.from({ length: oldChunkCount }, (_, i) => i);
+  const concurrency = 4;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < indices.length) {
+      const idx = indices[cursor];
+      cursor += 1;
+      await deleteDoc(
+        doc(adminDb, MEDIA_COLLECTION, RESUME_PDF_ASSET_ID, CHUNKS_SUBCOLLECTION, `chunk_${idx}`)
+      ).catch(() => {});
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, indices.length) }, () => worker()));
+  await deleteDoc(manifestRef).catch(() => {});
+}
+
+export async function uploadResumePdf(
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<ResumePdfMeta> {
+  const isPdf =
+    file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+  if (!isPdf) {
+    throw new Error('仅支持上传 PDF 格式（.pdf）的简历文件。');
+  }
+  if (file.size <= 0) {
+    throw new Error('所选 PDF 文件为空，请重新选择。');
+  }
+  if (file.size > MAX_MEDIA_BYTES) {
+    const mb = (file.size / (1024 * 1024)).toFixed(1);
+    throw new Error(`PDF 文件体积为 ${mb} MB，超出云端直传上限（20 MB），请压缩后再上传。`);
+  }
+
+  onProgress?.(5);
+
+  const buffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const chunkCount = Math.max(1, Math.ceil(bytes.length / RAW_CHUNK_BYTES));
+  if (chunkCount > MAX_CHUNK_COUNT) {
+    throw new Error('PDF 文件分片数量超出限制，请压缩后再试。');
+  }
+
+  const rawName = (file.name || 'resume.pdf').trim();
+  const safeFilename = (rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`).slice(
+    0,
+    180
+  );
+
+  // Remove previous resume PDF (media_assets rules disallow update; delete + create cleanly replaces)
+  await clearExistingResumePdfDocs();
+  onProgress?.(14);
+
+  const adminDb = getAdminDb();
+  const manifestPath = `${MEDIA_COLLECTION}/${RESUME_PDF_ASSET_ID}`;
+
+  try {
+    await setDoc(doc(adminDb, MEDIA_COLLECTION, RESUME_PDF_ASSET_ID), {
+      category: 'resume_pdf',
+      filename: safeFilename,
+      contentType: 'application/pdf',
+      size: bytes.length,
+      chunkCount,
+      isPublished: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, manifestPath);
+  }
+
+  onProgress?.(20);
+
+  let completedChunks = 0;
+  const concurrency = 3;
+  let nextIdx = 0;
+
+  const uploadWorker = async () => {
+    while (nextIdx < chunkCount) {
+      const idx = nextIdx;
+      nextIdx += 1;
+
+      const start = idx * RAW_CHUNK_BYTES;
+      const end = Math.min(start + RAW_CHUNK_BYTES, bytes.length);
+      const b64 = uint8ToBase64(bytes.subarray(start, end));
+      const chunkId = `chunk_${idx}`;
+      const chunkPath = `${MEDIA_COLLECTION}/${RESUME_PDF_ASSET_ID}/${CHUNKS_SUBCOLLECTION}/${chunkId}`;
+
+      try {
+        await setDoc(
+          doc(adminDb, MEDIA_COLLECTION, RESUME_PDF_ASSET_ID, CHUNKS_SUBCOLLECTION, chunkId),
+          {
+            index: idx,
+            data: b64,
+            updatedAt: serverTimestamp(),
+          }
+        );
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, chunkPath);
+      }
+
+      completedChunks += 1;
+      const pct = 20 + Math.round((completedChunks / chunkCount) * 76);
+      onProgress?.(Math.min(96, pct));
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, chunkCount) }, () => uploadWorker()));
+
+  // Refresh local caches immediately
+  if (blobUrlCache[RESUME_PDF_CLOUD_URL]) {
+    URL.revokeObjectURL(blobUrlCache[RESUME_PDF_CLOUD_URL]);
+  }
+  failedResolves.delete(RESUME_PDF_CLOUD_URL);
+  const pdfBlob = new Blob([bytes], { type: 'application/pdf' });
+  blobUrlCache[RESUME_PDF_CLOUD_URL] = URL.createObjectURL(pdfBlob);
+  mediaLoadProgress[RESUME_PDF_CLOUD_URL] = 100;
+  await writeToIdb(RESUME_PDF_ASSET_ID, pdfBlob, 'application/pdf');
+
+  const meta: ResumePdfMeta = {
+    filename: safeFilename,
+    size: bytes.length,
+    updatedAt: new Date().toISOString(),
+  };
+  resumePdfMetaRef.value = meta;
+  resumePdfCheckedRef.value = true;
+  onProgress?.(100);
+  return meta;
+}
+
+export async function deleteResumePdf(): Promise<void> {
+  await clearExistingResumePdfDocs();
+
+  if (blobUrlCache[RESUME_PDF_CLOUD_URL]) {
+    URL.revokeObjectURL(blobUrlCache[RESUME_PDF_CLOUD_URL]);
+    delete blobUrlCache[RESUME_PDF_CLOUD_URL];
+  }
+  delete mediaLoadProgress[RESUME_PDF_CLOUD_URL];
+  failedResolves.delete(RESUME_PDF_CLOUD_URL);
+  await deleteFromIdb(RESUME_PDF_ASSET_ID);
+
+  resumePdfMetaRef.value = null;
+  resumePdfCheckedRef.value = true;
+}
+
+export async function downloadResumePdf(fallbackFilename = 'resume.pdf'): Promise<void> {
+  const meta = resumePdfMetaRef.value ?? (await fetchResumePdfMeta());
+  if (!meta) {
+    throw new Error('暂未上传简历 PDF 文件。');
+  }
+
+  const blobUrl = await ensureDisplayMediaUrl(RESUME_PDF_CLOUD_URL);
+  if (!blobUrl) {
+    throw new Error('简历 PDF 下载失败，请检查网络后重试。');
+  }
+
+  const filename = meta.filename || fallbackFilename;
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename.toLowerCase().endsWith('.pdf') ? filename : `${filename}.pdf`;
+  link.rel = 'noopener';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
 }

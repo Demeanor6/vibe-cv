@@ -6,14 +6,21 @@ import {
   fetchSiteContent,
   loginAdminWithGoogle,
   logoutAdmin,
+  removeResumePdfFile,
   reorderPortfolioCases,
   resetSiteDefaults,
   saveSiteConfig,
   uploadMediaFile,
+  uploadResumePdfFile,
   verifyAdmin,
   updatePortfolioCase,
 } from '@/api/cms';
-import { getDisplayMediaUrl } from '@/api/media';
+import {
+  downloadResumePdf,
+  fetchResumePdfMeta,
+  getDisplayMediaUrl,
+  resumePdfMetaRef,
+} from '@/api/media';
 import { DEFAULT_CONFIG } from '@/data/cases';
 import { ADMIN_EMAIL, subscribeAuth } from '@/firebase';
 import type { PortfolioCase, SiteConfig, SiteContentPayload } from '@/types/cms';
@@ -47,6 +54,8 @@ const uploadProgress = ref(0);
 const toast = ref<{ type: 'ok' | 'err'; text: string } | null>(null);
 const confirmReset = ref(false);
 const confirmDeleteId = ref<number | null>(null);
+const resumePdfMeta = resumePdfMetaRef;
+const deletingResumePdf = ref(false);
 
 // Editable clones
 const draftConfig = ref<SiteConfig>(cloneConfig(props.config));
@@ -109,6 +118,7 @@ function syncDraftsFromPayload(payload: SiteContentPayload) {
 }
 
 async function hydrateFromCloud() {
+  void fetchResumePdfMeta();
   try {
     const latest = await fetchSiteContent({ forceRefresh: true, strict: true });
     emit('updated', latest);
@@ -400,6 +410,58 @@ async function handleUpload(
     uploadingField.value = '';
     uploadProgress.value = 0;
     input.value = '';
+  }
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+async function handleUploadResumePdf(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+
+  uploadingField.value = 'resume_pdf';
+  uploadProgress.value = 0;
+  try {
+    const meta = await uploadResumePdfFile(file, (pct) => {
+      uploadProgress.value = pct;
+    });
+    showToast(
+      'ok',
+      `简历 PDF 已上传生效（${meta.filename}，${formatFileSize(meta.size)}），前台已自动开启导出按钮`
+    );
+  } catch (err) {
+    handleApiError(err, '简历 PDF 上传失败');
+  } finally {
+    uploadingField.value = '';
+    uploadProgress.value = 0;
+    input.value = '';
+  }
+}
+
+async function handleDeleteResumePdf() {
+  if (deletingResumePdf.value) return;
+  deletingResumePdf.value = true;
+  try {
+    await removeResumePdfFile();
+    showToast('ok', '已删除简历 PDF，前台已自动隐藏导出按钮');
+  } catch (err) {
+    handleApiError(err, '删除简历 PDF 失败');
+  } finally {
+    deletingResumePdf.value = false;
+  }
+}
+
+async function handlePreviewResumePdf() {
+  try {
+    await downloadResumePdf();
+  } catch (err) {
+    handleApiError(err, '下载简历 PDF 失败');
   }
 }
 
@@ -1236,6 +1298,59 @@ onBeforeUnmount(() => {
           <!-- TAB 5: PERSONAL RESUME / CV -->
           <div v-else-if="activeTab === 'resume'" class="adm-grid-stack">
             <section class="adm-panel">
+              <div class="adm-panel-head">
+                <h3>简历 PDF 文件（前台导出）</h3>
+                <div class="adm-media-actions">
+                  <button
+                    v-if="resumePdfMeta"
+                    type="button"
+                    class="adm-btn-subtle"
+                    @click="handlePreviewResumePdf"
+                  >
+                    下载测试
+                  </button>
+                  <button
+                    v-if="resumePdfMeta"
+                    type="button"
+                    class="adm-icon-del"
+                    :disabled="deletingResumePdf"
+                    @click="handleDeleteResumePdf"
+                  >
+                    {{ deletingResumePdf ? '删除中…' : '删除 PDF' }}
+                  </button>
+                  <label class="adm-upload-btn">
+                    {{
+                      uploadingField === 'resume_pdf'
+                        ? `上传中 ${uploadProgress}%`
+                        : resumePdfMeta
+                          ? '替换 PDF'
+                          : '上传简历 PDF'
+                    }}
+                    <input
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      hidden
+                      @change="handleUploadResumePdf"
+                    />
+                  </label>
+                </div>
+              </div>
+              <p class="adm-help-text">
+                上传 PDF 文件后会立即存入云端数据库并生效（无需额外保存），前台点击「导出简历 PDF」将直接下载该文件；未上传或删除后，前台会自动隐藏导出按钮。
+              </p>
+              <div v-if="resumePdfMeta" class="adm-pdf-box">
+                <div class="adm-pdf-badge">PDF</div>
+                <div class="adm-pdf-meta">
+                  <strong>{{ resumePdfMeta.filename }}</strong>
+                  <span>{{ formatFileSize(resumePdfMeta.size) }} · 已开启前台导出</span>
+                </div>
+              </div>
+              <div v-else class="adm-pdf-empty">
+                暂未上传简历 PDF（前台导出按钮当前已隐藏）
+              </div>
+            </section>
+
+            <section class="adm-panel">
               <h3>个人基础资料</h3>
               <div class="adm-form-2col">
                 <label class="adm-field">
@@ -2009,6 +2124,56 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+
+.adm-pdf-box {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid #d7e4dd;
+  border-radius: 5px;
+  background: #f4f9f6;
+}
+
+.adm-pdf-badge {
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: #11402c;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.adm-pdf-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.adm-pdf-meta strong {
+  font-size: 13.5px;
+  color: #0d0f0e;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.adm-pdf-meta span {
+  font-size: 12px;
+  color: #4f6359;
+}
+
+.adm-pdf-empty {
+  padding: 12px 14px;
+  border: 1px dashed #cfd9d4;
+  border-radius: 5px;
+  background: #fafcfb;
+  font-size: 12.5px;
+  color: #66786f;
 }
 
 .adm-img-box {

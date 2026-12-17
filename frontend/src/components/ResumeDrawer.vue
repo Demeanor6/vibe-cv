@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import { getDisplayMediaUrl } from '@/api/media';
+import { computed, onMounted, ref, watch } from 'vue';
+import {
+  downloadResumePdf,
+  fetchResumePdfMeta,
+  getDisplayMediaUrl,
+  resumePdfMetaRef,
+} from '@/api/media';
 import { DEFAULT_CONFIG } from '@/data/cases';
 import type { PortfolioCase, SiteConfig } from '@/types/cms';
 
@@ -48,8 +53,33 @@ const portraitStyle = computed(() => {
   };
 });
 
-function handlePrint() {
-  window.print();
+const resumePdfMeta = resumePdfMetaRef;
+const exportingPdf = ref(false);
+
+onMounted(() => {
+  void fetchResumePdfMeta();
+});
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      void fetchResumePdfMeta();
+    }
+  }
+);
+
+async function handleExportPdf() {
+  if (!resumePdfMeta.value || exportingPdf.value) return;
+  exportingPdf.value = true;
+  try {
+    const fallbackName = `${(resume.value.name || 'resume').trim() || 'resume'}.pdf`;
+    await downloadResumePdf(fallbackName);
+  } catch (err) {
+    console.error('Export resume PDF failed:', err);
+  } finally {
+    exportingPdf.value = false;
+  }
 }
 </script>
 
@@ -72,8 +102,14 @@ function handlePrint() {
             <span class="resume-doc-label">个人简历</span>
           </div>
           <div class="resume-top-actions">
-            <button type="button" class="r-btn r-btn-ghost" @click="handlePrint">
-              导出 / 打印 PDF
+            <button
+              v-if="resumePdfMeta"
+              type="button"
+              class="r-btn r-btn-ghost"
+              :disabled="exportingPdf"
+              @click="handleExportPdf"
+            >
+              {{ exportingPdf ? '正在导出…' : '导出简历 PDF' }}
             </button>
             <button type="button" class="r-btn r-btn-primary" @click="emit('close')">
               返回
@@ -311,9 +347,14 @@ function handlePrint() {
   border: 1px solid #d5ded9;
 }
 
-.r-btn-ghost:hover {
+.r-btn-ghost:hover:not(:disabled) {
   background: #eef4f1;
   border-color: #b7c8bf;
+}
+
+.r-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .r-btn-primary {
