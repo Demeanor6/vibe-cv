@@ -4,7 +4,9 @@ import { fetchSiteContent, prefetchSiteContent, readCachedSiteContent } from '@/
 import {
   ensureDisplayMediaUrl,
   getDisplayMediaUrl,
+  getMediaLoadProgress,
   isCloudMediaUrl,
+  peekDisplayMediaUrl,
   preloadPayloadMedia,
 } from '@/api/media';
 import AdminPanel from '@/components/AdminPanel.vue';
@@ -96,11 +98,15 @@ const hintRef = ref<HTMLElement | null>(null);
 const ticketRef = ref<HTMLElement | null>(null);
 const descRef = ref<HTMLElement | null>(null);
 const caseVideoRefs = ref<(HTMLVideoElement | null)[]>([]);
+const caseVideoReady = reactive<Record<number, boolean>>({});
 
 const activeCase = computed<PortfolioCase>(() => {
   if (!cases.value.length) return DEFAULT_CASES[0];
   return cases.value[currentIndex.value] || cases.value[0];
 });
+
+const activeCaseVideoReady = computed(() => Boolean(caseVideoReady[activeCase.value.id]));
+const activeCaseLoadPct = computed(() => getMediaLoadProgress(activeCase.value.video_url));
 
 const caseCounter = computed(() => {
   const total = Math.max(1, cases.value.length);
@@ -195,9 +201,32 @@ function getDescChildren(): HTMLElement[] {
   return Array.from(descRef.value.children) as HTMLElement[];
 }
 
+function onCaseVideoLoadStart(caseId: number, idx: number) {
+  const vid = caseVideoRefs.value[idx];
+  if (!vid || vid.readyState < 2) {
+    caseVideoReady[caseId] = false;
+  }
+}
+
+function onCaseVideoReady(caseId: number, idx: number) {
+  caseVideoReady[caseId] = true;
+  const vid = caseVideoRefs.value[idx];
+  if (vid && mode.value === 'case' && idx === currentIndex.value && !adminOpen.value && vid.src) {
+    vid.style.opacity = '1';
+    if (vid.paused) {
+      const p = vid.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+  }
+}
+
 function setCaseVideoRef(el: unknown, index: number) {
   const vid = (el as HTMLVideoElement | null) ?? null;
   caseVideoRefs.value[index] = vid;
+  const item = cases.value[index];
+  if (vid && item && vid.readyState >= 2) {
+    caseVideoReady[item.id] = true;
+  }
   if (vid && mode.value === 'case') {
     const isCurrent = index === currentIndex.value;
     vid.style.opacity = isCurrent ? '1' : '0';
@@ -625,23 +654,34 @@ function heroIn() {
 }
 
 function preloadCase(idx: number) {
+  const item = cases.value[idx];
+  if (item?.video_url && isCloudMediaUrl(item.video_url)) {
+    void ensureDisplayMediaUrl(item.video_url);
+  }
   const vid = caseVideoRefs.value[idx];
   if (!vid) return;
   if (vid.preload !== 'auto') {
     vid.preload = 'auto';
-    if (vid.readyState === 0) {
-      vid.load();
-    }
+  }
+  if (vid.src && vid.readyState === 0) {
+    vid.load();
   }
 }
 
 function playOnly(idx: number) {
+  preloadCase(idx);
   caseVideoRefs.value.forEach((vid, i) => {
     if (!vid) return;
     if (i === idx) {
-      vid.currentTime = 0;
-      const p = vid.play();
-      if (p && typeof p.catch === 'function') p.catch(() => {});
+      if (vid.src) {
+        try {
+          vid.currentTime = 0;
+        } catch {
+          // Ignore seek errors while metadata is still loading
+        }
+        const p = vid.play();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
     } else {
       vid.pause();
     }
@@ -894,6 +934,8 @@ async function toCase(targetIdx = 0) {
 
   const safeIdx = Math.max(0, Math.min(targetIdx, Math.max(0, cases.value.length - 1)));
   currentIndex.value = safeIdx;
+  // Give the target showcase video a 1.5-2.5s head start while the transition clip plays
+  preloadCase(safeIdx);
   await nextTick();
 
   heroOut();
@@ -996,6 +1038,7 @@ async function swapTo(nextIdx: number) {
   if (busy || mode.value !== 'case' || !cases.value.length) return;
   if (nextIdx === currentIndex.value) return;
   setBusy(true);
+  preloadCase(nextIdx);
 
   const prevIdx = currentIndex.value;
   const oldVid = caseVideoRefs.value[prevIdx];
@@ -1391,6 +1434,7 @@ onMounted(async () => {
     await nextTick();
     place('hero');
     loadTransitionBlob(siteConfig.value.transition_video_url);
+    preloadCase(0);
 
     // Refresh silently from cloud in background; strict mode ensures network errors NEVER overwrite with defaults
     void initialCloudPrefetch
@@ -1422,6 +1466,7 @@ onMounted(async () => {
     await nextTick();
     place('hero');
     loadTransitionBlob(siteConfig.value.transition_video_url);
+    preloadCase(0);
   }
 
   const plateReady = new Promise<void>((resolve) => {
@@ -1555,16 +1600,38 @@ onBeforeUnmount(() => {
       <div ref="screenRef" class="screen">
         <video
           v-for="(item, idx) in cases"
-          :key="`${item.id}-${getDisplayMediaUrl(item.video_url) || item.video_url}`"
+          :key="item.id"
           :ref="(el) => setCaseVideoRef(el, idx)"
-          :src="hasResolvedData ? getDisplayMediaUrl(item.video_url) : ''"
+          :src="hasResolvedData ? peekDisplayMediaUrl(item.video_url) : ''"
           muted
           loop
           playsinline
           webkit-playsinline="true"
           disablepictureinpicture
-          :preload="idx === 0 ? 'auto' : 'none'"
+          :preload="idx === currentIndex || idx === 0 ? 'auto' : 'metadata'"
+          @loadstart="onCaseVideoLoadStart(item.id, idx)"
+          @loadeddata="onCaseVideoReady(item.id, idx)"
+          @canplay="onCaseVideoReady(item.id, idx)"
+          @playing="onCaseVideoReady(item.id, idx)"
         />
+        <div
+          class="screen-loader"
+          :class="{ 'is-hidden': mode !== 'case' || activeCaseVideoReady }"
+          aria-hidden="true"
+        >
+          <div class="screen-loader-inner">
+            <div class="screen-loader-bar">
+              <span
+                class="screen-loader-fill"
+                :class="{ 'is-indeterminate': activeCaseLoadPct <= 0 }"
+                :style="activeCaseLoadPct > 0 ? { width: `${activeCaseLoadPct}%` } : undefined"
+              />
+            </div>
+            <div class="screen-loader-label">
+              {{ activeCaseLoadPct > 0 ? `LOADING PREVIEW ${activeCaseLoadPct}%` : 'LOADING PREVIEW' }}
+            </div>
+          </div>
+        </div>
         <div ref="flashRef" class="flash" />
       </div>
 

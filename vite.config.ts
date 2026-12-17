@@ -1,3 +1,4 @@
+import { cloudflare } from '@cloudflare/vite-plugin';
 import tailwindcss from '@tailwindcss/vite';
 import vue from '@vitejs/plugin-vue';
 import fs from 'fs';
@@ -14,6 +15,7 @@ export default defineConfig(() => {
     plugins: [
       vue(),
       tailwindcss(),
+      cloudflare(),
       // Copies frontend/src/assets into dist/ so root-relative URLs still resolve in production builds.
       {
         name: 'copy-unbundled-src-assets',

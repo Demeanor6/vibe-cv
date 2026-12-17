@@ -29,10 +29,12 @@ interface CachedAssetRecord {
 }
 
 const blobUrlCache = reactive<Record<string, string>>({});
+const mediaLoadProgress = reactive<Record<string, number>>({});
 const pendingResolves = new Map<string, Promise<string>>();
 const failedResolves = new Map<string, number>();
 const FAILED_RETRY_COOLDOWN_MS = 15_000;
 let idbPromise: Promise<IDBDatabase | null> | null = null;
+let preloadGeneration = 0;
 
 export function isCloudMediaUrl(url: string | null | undefined): boolean {
   return typeof url === 'string' && url.startsWith(CLOUD_MEDIA_PREFIX);
@@ -372,8 +374,11 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
     if (cached?.blob) {
       const objectUrl = URL.createObjectURL(cached.blob);
       blobUrlCache[trimmed] = objectUrl;
+      mediaLoadProgress[trimmed] = 100;
       return objectUrl;
     }
+
+    mediaLoadProgress[trimmed] = 5;
 
     // 2. Fetch manifest and chunk_0 in parallel (halves RTT for single-chunk images!)
     const manifestPath = `${MEDIA_COLLECTION}/${assetId}`;
@@ -426,12 +431,16 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
       return '';
     }
 
-    // 3. Fetch any remaining chunks in parallel batches of 6 (direct getDoc, zero list queries)
+    // 3. Fetch any remaining chunks using a sliding-window concurrency pool (8 workers)
+    // so fast chunks immediately pull the next chunk without waiting on stragglers.
     const parts: Uint8Array<ArrayBuffer>[] = new Array(chunkCount);
     const missingIndices: number[] = [];
+    let completedCount = 0;
 
     if (firstChunkBytes) {
       parts[0] = firstChunkBytes;
+      completedCount = 1;
+      mediaLoadProgress[trimmed] = Math.min(95, Math.round((completedCount / chunkCount) * 90) + 5);
     } else {
       missingIndices.push(0);
     }
@@ -439,41 +448,48 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
       missingIndices.push(i);
     }
 
-    const batchSize = 6;
+    const concurrency = Math.min(8, Math.max(1, missingIndices.length));
+    let cursor = 0;
     try {
-      for (let start = 0; start < missingIndices.length; start += batchSize) {
-        const batchIndices = missingIndices.slice(start, start + batchSize);
-
-        await Promise.all(
-          batchIndices.map(async (idx) => {
-            const chunkId = `chunk_${idx}`;
-            const chunkPath =
-              idx === 0
-                ? firstChunkPath
-                : `${MEDIA_COLLECTION}/${assetId}/${CHUNKS_SUBCOLLECTION}/${chunkId}`;
-            try {
-              const snap = await getDoc(
-                doc(publicDb, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, chunkId)
-              );
-              if (!snap.exists()) {
-                throw new Error(`Missing media chunk ${chunkId}`);
-              }
-              const data = snap.data() as { data?: unknown };
-              if (typeof data.data !== 'string') {
-                throw new Error(`Invalid media chunk ${chunkId}`);
-              }
-              parts[idx] = base64ToUint8(data.data);
-            } catch (error) {
-              if (isOfflineFirestoreError(error)) {
-                throw error;
-              }
-              handleFirestoreError(error, OperationType.GET, chunkPath);
+      const worker = async () => {
+        while (cursor < missingIndices.length) {
+          const idx = missingIndices[cursor];
+          cursor += 1;
+          const chunkId = `chunk_${idx}`;
+          const chunkPath =
+            idx === 0
+              ? firstChunkPath
+              : `${MEDIA_COLLECTION}/${assetId}/${CHUNKS_SUBCOLLECTION}/${chunkId}`;
+          try {
+            const snap = await getDoc(
+              doc(publicDb, MEDIA_COLLECTION, assetId, CHUNKS_SUBCOLLECTION, chunkId)
+            );
+            if (!snap.exists()) {
+              throw new Error(`Missing media chunk ${chunkId}`);
             }
-          })
-        );
-      }
+            const data = snap.data() as { data?: unknown };
+            if (typeof data.data !== 'string') {
+              throw new Error(`Invalid media chunk ${chunkId}`);
+            }
+            parts[idx] = base64ToUint8(data.data);
+            completedCount += 1;
+            mediaLoadProgress[trimmed] = Math.min(
+              96,
+              Math.round((completedCount / chunkCount) * 90) + 5
+            );
+          } catch (error) {
+            if (isOfflineFirestoreError(error)) {
+              throw error;
+            }
+            handleFirestoreError(error, OperationType.GET, chunkPath);
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
     } catch {
       failedResolves.set(trimmed, Date.now());
+      delete mediaLoadProgress[trimmed];
       return '';
     }
 
@@ -481,6 +497,7 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
     const blob = new Blob(parts, { type: contentType });
     const objectUrl = URL.createObjectURL(blob);
     blobUrlCache[trimmed] = objectUrl;
+    mediaLoadProgress[trimmed] = 100;
     void writeToIdb(assetId, blob, contentType);
     return objectUrl;
   })();
@@ -491,6 +508,21 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
   } finally {
     pendingResolves.delete(trimmed);
   }
+}
+
+export function peekDisplayMediaUrl(rawUrl: string | null | undefined): string {
+  if (!rawUrl || !rawUrl.trim()) return '';
+  const trimmed = rawUrl.trim();
+  if (!isCloudMediaUrl(trimmed)) return trimmed;
+  return blobUrlCache[trimmed] || '';
+}
+
+export function getMediaLoadProgress(rawUrl: string | null | undefined): number {
+  if (!rawUrl || !rawUrl.trim()) return 0;
+  const trimmed = rawUrl.trim();
+  if (!isCloudMediaUrl(trimmed)) return 0;
+  if (blobUrlCache[trimmed]) return 100;
+  return mediaLoadProgress[trimmed] || 0;
 }
 
 export function getDisplayMediaUrl(rawUrl: string | null | undefined): string {
@@ -509,7 +541,11 @@ export function getDisplayMediaUrl(rawUrl: string | null | undefined): string {
 }
 
 export function preloadPayloadMedia(payload: SiteContentPayload): void {
-  const urls = new Set<string>();
+  const generation = ++preloadGeneration;
+  const heroImages = new Set<string>();
+  const primaryVideos = new Set<string>();
+  const secondaryVideos: string[] = [];
+
   const cfg = payload.config;
   if (cfg) {
     [
@@ -518,17 +554,43 @@ export function preloadPayloadMedia(payload: SiteContentPayload): void {
       cfg.badge_image_url,
       cfg.badge_photo_url,
       cfg.case_plate_url,
-      cfg.transition_video_url,
     ].forEach((u) => {
-      if (isCloudMediaUrl(u)) urls.add(u);
+      if (isCloudMediaUrl(u)) heroImages.add(u.trim());
     });
+    if (isCloudMediaUrl(cfg.transition_video_url)) {
+      primaryVideos.add(cfg.transition_video_url.trim());
+    }
   }
+
   if (Array.isArray(payload.cases)) {
-    payload.cases.forEach((c) => {
-      if (isCloudMediaUrl(c.video_url)) urls.add(c.video_url);
+    payload.cases.forEach((c, idx) => {
+      if (!isCloudMediaUrl(c.video_url)) return;
+      const u = c.video_url.trim();
+      if (idx === 0) {
+        primaryVideos.add(u);
+      } else if (!primaryVideos.has(u) && !secondaryVideos.includes(u)) {
+        secondaryVideos.push(u);
+      }
     });
   }
-  urls.forEach((u) => {
-    void ensureDisplayMediaUrl(u);
-  });
+
+  void (async () => {
+    // Stage 0: Hero images first so above-the-fold visuals paint immediately
+    if (heroImages.size) {
+      await Promise.all(Array.from(heroImages, (u) => ensureDisplayMediaUrl(u).catch(() => '')));
+    }
+    if (generation !== preloadGeneration) return;
+
+    // Stage 1: First portfolio video + transition clip get full bandwidth before background cases
+    if (primaryVideos.size) {
+      await Promise.all(Array.from(primaryVideos, (u) => ensureDisplayMediaUrl(u).catch(() => '')));
+    }
+    if (generation !== preloadGeneration) return;
+
+    // Stage 2: Remaining portfolio videos sequentially in the background so they never starve case #0
+    for (const u of secondaryVideos) {
+      if (generation !== preloadGeneration) return;
+      await ensureDisplayMediaUrl(u).catch(() => '');
+    }
+  })();
 }
