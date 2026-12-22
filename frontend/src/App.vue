@@ -53,6 +53,8 @@ const cases = ref<PortfolioCase[]>(
 const hasResolvedData = ref(Boolean(cachedCloudBoot));
 const hasLoadedCloudData = ref(false);
 const contentReady = ref(false);
+const loadFailed = ref(false);
+const retryingLoad = ref(false);
 
 const mode = ref<Mode>('hero');
 const isCasePose = ref(false);
@@ -238,7 +240,7 @@ function setCaseVideoRef(el: unknown, index: number) {
 }
 
 function isOverlayActive(): boolean {
-  return resumeOpen.value || adminOpen.value;
+  return resumeOpen.value || adminOpen.value || loadFailed.value;
 }
 
 async function applyContentPayload(payload: SiteContentPayload) {
@@ -1390,16 +1392,52 @@ async function loadTransitionBlob(srcUrl: string) {
   }
 }
 
+async function revealPortfolioStage(visualWaitMs = 2200) {
+  loadFailed.value = false;
+  await Promise.race([ensureHeroVisualsReady(siteConfig.value), wait(visualWaitMs)]);
+  contentReady.value = true;
+  await nextTick();
+  place('hero');
+  loadTransitionBlob(siteConfig.value.transition_video_url);
+  preloadCase(0);
+
+  const plateReady = new Promise<void>((resolve) => {
+    const img = plateRef.value;
+    if (!img || !img.src || img.complete) {
+      resolve();
+      return;
+    }
+    img.addEventListener('load', () => resolve(), { once: true });
+    img.addEventListener('error', () => resolve(), { once: true });
+  });
+
+  const fontsReady = document.fonts ? document.fonts.ready.then(() => {}) : Promise.resolve();
+  await Promise.race([Promise.all([fontsReady, plateReady]), wait(1400)]);
+  requestAnimationFrame(() => runEntrance());
+}
+
+async function handleRetryLoad() {
+  if (retryingLoad.value) return;
+  retryingLoad.value = true;
+  try {
+    const payload = await fetchSiteContent({ forceRefresh: true, strict: true });
+    hasLoadedCloudData.value = true;
+    await applyContentPayload(payload);
+    if (!contentReady.value) {
+      await revealPortfolioStage(2200);
+    } else {
+      loadFailed.value = false;
+    }
+  } catch {
+    loadFailed.value = !hasResolvedData.value;
+  } finally {
+    retryingLoad.value = false;
+  }
+}
+
 function onNetworkOnline() {
   if (hasLoadedCloudData.value) return;
-  void fetchSiteContent({ forceRefresh: true, strict: true })
-    .then((payload) => {
-      hasLoadedCloudData.value = true;
-      return applyContentPayload(payload);
-    })
-    .catch(() => {
-      // Still offline or unreachable; keep current displayed content untouched
-    });
+  void handleRetryLoad();
 }
 
 onMounted(async () => {
@@ -1418,23 +1456,9 @@ onMounted(async () => {
   window.addEventListener('hashchange', onHashChange);
   window.addEventListener('online', onNetworkOnline);
 
-  failsafeTimer = window.setTimeout(() => {
-    hasResolvedData.value = true;
-    contentReady.value = true;
-    void nextTick(() => {
-      place('hero');
-      requestAnimationFrame(() => runEntrance());
-    });
-  }, 5500);
-
   if (cachedCloudBoot) {
     // Repeat visit: cached cloud data is already active — resolve IndexedDB blobs (~15ms) and reveal immediately
-    await Promise.race([ensureHeroVisualsReady(siteConfig.value), wait(450)]);
-    contentReady.value = true;
-    await nextTick();
-    place('hero');
-    loadTransitionBlob(siteConfig.value.transition_video_url);
-    preloadCase(0);
+    await revealPortfolioStage(450);
 
     // Refresh silently from cloud in background; strict mode ensures network errors NEVER overwrite with defaults
     void initialCloudPrefetch
@@ -1446,44 +1470,16 @@ onMounted(async () => {
         // Keep cached cloud content untouched when network is temporarily unavailable
       });
   } else {
-    // Brand-new visit: wait cleanly for Firestore + hero image before revealing so default data never flashes
-    const contentSync = initialCloudPrefetch
-      .catch(() => fetchSiteContent())
-      .then((payload) => {
-        if (readCachedSiteContent()) {
-          hasLoadedCloudData.value = true;
-        }
-        return applyContentPayload(payload);
-      })
-      .catch(() => {
-        hasResolvedData.value = true;
-      });
-
-    await Promise.race([contentSync, wait(4000)]);
-    hasResolvedData.value = true;
-    await Promise.race([ensureHeroVisualsReady(siteConfig.value), wait(2200)]);
-    contentReady.value = true;
-    await nextTick();
-    place('hero');
-    loadTransitionBlob(siteConfig.value.transition_video_url);
-    preloadCase(0);
-  }
-
-  const plateReady = new Promise<void>((resolve) => {
-    const img = plateRef.value;
-    if (!img || !img.src || img.complete) {
-      resolve();
-      return;
+    // Brand-new visit: never reveal built-in template defaults; wait for cloud (with retries) or show retry screen
+    try {
+      const payload = await initialCloudPrefetch;
+      hasLoadedCloudData.value = true;
+      await applyContentPayload(payload);
+      await revealPortfolioStage(2200);
+    } catch {
+      loadFailed.value = true;
     }
-    img.addEventListener('load', () => resolve(), { once: true });
-    img.addEventListener('error', () => resolve(), { once: true });
-  });
-
-  const fontsReady = document.fonts ? document.fonts.ready.then(() => {}) : Promise.resolve();
-
-  Promise.race([Promise.all([fontsReady, plateReady]), wait(1400)]).then(() => {
-    requestAnimationFrame(() => runEntrance());
-  });
+  }
 });
 
 onBeforeUnmount(() => {
@@ -1507,8 +1503,27 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="stageRef" class="stage" :class="{ 'm-case': isCasePose }">
+    <!-- Network error retry curtain (shown only on cold uncached visit when all cloud retries fail) -->
+    <div v-if="loadFailed && !adminOpen" class="load-error-curtain" role="alert">
+      <div class="load-error-card">
+        <div class="load-error-pill">NETWORK UNAVAILABLE</div>
+        <h2 class="load-error-title">网络波动，内容加载失败</h2>
+        <p class="load-error-desc">
+          当前网络环境暂时无法连接到云端服务，请检查网络连接后点击重试。
+        </p>
+        <button
+          type="button"
+          class="load-error-btn"
+          :disabled="retryingLoad"
+          @click="handleRetryLoad"
+        >
+          {{ retryingLoad ? '正在重新加载…' : '重新加载' }}
+        </button>
+      </div>
+    </div>
+
     <!-- Minimal ambient boot curtain shown only on first uncached cloud fetch -->
-    <div v-if="!contentReady && !adminOpen" class="boot-curtain" aria-hidden="true">
+    <div v-if="!contentReady && !loadFailed && !adminOpen" class="boot-curtain" aria-hidden="true">
       <div class="boot-line"><span class="boot-pulse" /></div>
     </div>
 

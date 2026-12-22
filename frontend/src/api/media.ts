@@ -389,6 +389,51 @@ export async function uploadCloudMedia(
   };
 }
 
+async function fetchViaCloudMediaProxy(
+  assetId: string,
+  trimmedUrl: string
+): Promise<{ blob: Blob; contentType: string } | null> {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(`/api/cloud/media/${encodeURIComponent(assetId)}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type') || 'application/octet-stream';
+    // Guard against SPA index.html fallback when running without Worker
+    if (contentType.includes('text/html')) return null;
+
+    const totalBytes = Number(res.headers.get('content-length')) || 0;
+    if (totalBytes > 0 && res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array<ArrayBuffer>[] = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
+          copy.set(value);
+          chunks.push(copy);
+          received += value.byteLength;
+          mediaLoadProgress[trimmedUrl] = Math.min(96, Math.round((received / totalBytes) * 90) + 5);
+        }
+      }
+      return { blob: new Blob(chunks, { type: contentType }), contentType };
+    }
+
+    const blob = await res.blob();
+    if (blob.size <= 0) return null;
+    return { blob, contentType };
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): Promise<string> {
   if (!rawUrl || !rawUrl.trim()) return '';
   const trimmed = rawUrl.trim();
@@ -416,7 +461,18 @@ export async function ensureDisplayMediaUrl(rawUrl: string | null | undefined): 
 
     mediaLoadProgress[trimmed] = 5;
 
-    // 2. Fetch manifest and chunk_0 in parallel (halves RTT for single-chunk images!)
+    // 2. Try same-origin Cloudflare Worker proxy + Edge Cache first (fast & works without VPN)
+    const proxied = await fetchViaCloudMediaProxy(assetId, trimmed);
+    if (proxied) {
+      failedResolves.delete(trimmed);
+      const objectUrl = URL.createObjectURL(proxied.blob);
+      blobUrlCache[trimmed] = objectUrl;
+      mediaLoadProgress[trimmed] = 100;
+      void writeToIdb(assetId, proxied.blob, proxied.contentType);
+      return objectUrl;
+    }
+
+    // 3. Fallback: fetch manifest and chunk_0 directly from Firestore (e.g. local Vite dev)
     const manifestPath = `${MEDIA_COLLECTION}/${assetId}`;
     const firstChunkId = 'chunk_0';
     const firstChunkPath = `${MEDIA_COLLECTION}/${assetId}/${CHUNKS_SUBCOLLECTION}/${firstChunkId}`;
@@ -648,6 +704,31 @@ function parseResumePdfMeta(raw: Record<string, unknown>): ResumePdfMeta | null 
 }
 
 export async function fetchResumePdfMeta(): Promise<ResumePdfMeta | null> {
+  // 1. Try same-origin Cloudflare Edge-cached proxy first
+  if (typeof window !== 'undefined' && typeof fetch !== 'undefined') {
+    try {
+      const res = await fetch(`/api/cloud/media/${RESUME_PDF_ASSET_ID}?meta=1`);
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && ct.includes('application/json')) {
+        const data = (await res.json()) as {
+          exists?: boolean;
+          filename?: string;
+          size?: number;
+          updatedAt?: string | null;
+        };
+        if (data && typeof data.exists === 'boolean') {
+          const meta = data.exists ? parseResumePdfMeta(data as Record<string, unknown>) : null;
+          resumePdfMetaRef.value = meta;
+          resumePdfCheckedRef.value = true;
+          return meta;
+        }
+      }
+    } catch {
+      // Fall through to direct Firestore read
+    }
+  }
+
+  // 2. Fallback to direct Firestore read
   const refDoc = doc(publicDb, MEDIA_COLLECTION, RESUME_PDF_ASSET_ID);
   const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
   try {
@@ -813,6 +894,9 @@ export async function uploadResumePdf(
   };
   resumePdfMetaRef.value = meta;
   resumePdfCheckedRef.value = true;
+  if (typeof fetch !== 'undefined') {
+    void fetch('/api/cloud/purge', { method: 'POST' }).catch(() => {});
+  }
   onProgress?.(100);
   return meta;
 }
@@ -830,6 +914,9 @@ export async function deleteResumePdf(): Promise<void> {
 
   resumePdfMetaRef.value = null;
   resumePdfCheckedRef.value = true;
+  if (typeof fetch !== 'undefined') {
+    void fetch('/api/cloud/purge', { method: 'POST' }).catch(() => {});
+  }
 }
 
 export async function downloadResumePdf(fallbackFilename = 'resume.pdf'): Promise<void> {

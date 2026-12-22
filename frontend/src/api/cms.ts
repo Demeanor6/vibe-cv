@@ -424,51 +424,114 @@ export function setStoredToken(token: string): void {
   }
 }
 
+function purgeEdgeCache(): void {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return;
+  void fetch('/api/cloud/purge', { method: 'POST' }).catch(() => {});
+}
+
+async function readCloudProxyContent(forceRefresh = false): Promise<{
+  hasConfig: boolean;
+  hasCases: boolean;
+  config: SiteConfig;
+  cases: PortfolioCase[];
+} | null> {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 6500);
+  try {
+    const endpoint = forceRefresh ? '/api/cloud/content?refresh=1' : '/api/cloud/content';
+    const res = await fetch(endpoint, { signal: controller.signal });
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) return null;
+
+    const raw = (await res.json()) as {
+      hasConfig?: boolean;
+      hasCases?: boolean;
+      config?: Record<string, unknown> | null;
+      cases?: Record<string, unknown>[];
+    };
+    const hasConfig = Boolean(raw?.hasConfig && raw.config);
+    const parsedCases = Array.isArray(raw?.cases)
+      ? raw.cases
+          .map((c) => docToPortfolioCase(c))
+          .sort((a, b) => a.order - b.order || a.id - b.id)
+      : [];
+    const hasCases = parsedCases.length > 0;
+    if (!hasConfig && !hasCases) return null;
+
+    return {
+      hasConfig,
+      hasCases,
+      config: hasConfig ? docToSiteConfig(raw.config as Record<string, unknown>) : DEFAULT_CONFIG,
+      cases: hasCases ? parsedCases : DEFAULT_CASES,
+    };
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function readCloudContentOnce(forceRefresh = false): Promise<SiteContentPayload | null> {
+  // 1. Prefer same-origin Cloudflare Worker proxy + Edge Cache (works even without Google/VPN access)
+  const proxied = await readCloudProxyContent(forceRefresh);
+  if (proxied && (proxied.hasConfig || proxied.hasCases)) {
+    return { config: proxied.config, cases: proxied.cases };
+  }
+
+  // 2. Fall back to direct Firestore read (e.g. local Vite dev without Worker)
+  const cloud = await readFirestoreContent();
+  if (cloud.hasConfig || cloud.hasCases) {
+    return { config: cloud.config, cases: cloud.cases };
+  }
+  return null;
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchSiteContentInternal(options?: {
   strict?: boolean;
+  forceRefresh?: boolean;
 }): Promise<SiteContentPayload> {
-  let cloudError: unknown = null;
-  try {
-    const cloud = await readFirestoreContent();
-    if (cloud.hasConfig || cloud.hasCases) {
-      const payload = { config: cloud.config, cases: cloud.cases };
-      writeCachedSiteContent(payload);
-      preloadPayloadMedia(payload);
-      return payload;
+  const cached = !options?.strict ? readCachedSiteContent() : null;
+  const maxAttempts = options?.strict || cached ? 1 : 3;
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (attempt > 0) {
+      await delayMs(attempt * 800);
     }
-  } catch (err) {
-    cloudError = err;
-    // Fall back to local cache / local API / defaults if Firestore is temporarily unreachable
+    try {
+      const payload = await readCloudContentOnce(Boolean(options?.forceRefresh));
+      if (payload) {
+        writeCachedSiteContent(payload);
+        preloadPayloadMedia(payload);
+        return payload;
+      }
+    } catch (err) {
+      lastError = err;
+    }
   }
 
   if (options?.strict) {
-    throw cloudError instanceof Error
-      ? cloudError
+    throw lastError instanceof Error
+      ? lastError
       : new Error('云端内容暂时无法获取，已保留当前页面内容。');
   }
 
-  // Always prefer last known good cloud data cached in localStorage over stale local defaults
-  const cached = readCachedSiteContent();
+  // Always prefer last known good cloud data cached in localStorage
   if (cached) {
     preloadPayloadMedia(cached);
     return cached;
   }
 
-  try {
-    const res = await fetch('/api/content/');
-    const contentType = res.headers.get('content-type') || '';
-    if (res.ok && contentType.includes('application/json')) {
-      const payload = (await res.json()) as SiteContentPayload;
-      if (payload?.config && Array.isArray(payload.cases) && payload.cases.length > 0) {
-        preloadPayloadMedia(payload);
-        return payload;
-      }
-    }
-  } catch {
-    // Fall back to built-in defaults
-  }
-
-  return { config: DEFAULT_CONFIG, cases: DEFAULT_CASES };
+  // Never silently fall back to template DEFAULT_CONFIG/DEFAULT_CASES for visitors;
+  // let the UI display a clean retry screen instead.
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('网络连接异常，暂无法加载作品集内容，请重试。');
 }
 
 export function prefetchSiteContent(): Promise<SiteContentPayload> {
@@ -490,7 +553,10 @@ export async function fetchSiteContent(options?: {
   if (!options?.forceRefresh && !options?.strict && bootFetchPromise) {
     return bootFetchPromise;
   }
-  return fetchSiteContentInternal({ strict: options?.strict });
+  return fetchSiteContentInternal({
+    strict: options?.strict,
+    forceRefresh: options?.forceRefresh,
+  });
 }
 
 export async function loginAdminWithGoogle(): Promise<{
@@ -555,6 +621,7 @@ export async function saveSiteConfig(patch: Partial<SiteConfig>): Promise<SiteCo
   const fresh = await readFirestoreContent();
   const payload = { config: fresh.config, cases: fresh.cases };
   writeCachedSiteContent(payload);
+  purgeEdgeCache();
   return payload;
 }
 
@@ -592,6 +659,7 @@ export async function createPortfolioCase(
 
   const fresh = await readFirestoreContent();
   writeCachedSiteContent({ config: fresh.config, cases: fresh.cases });
+  purgeEdgeCache();
   const created = fresh.cases.find((c) => c.id === newId) || docToPortfolioCase(docData);
   return { config: fresh.config, cases: fresh.cases, case: created };
 }
@@ -643,6 +711,7 @@ export async function updatePortfolioCase(
 
   const fresh = await readFirestoreContent();
   writeCachedSiteContent({ config: fresh.config, cases: fresh.cases });
+  purgeEdgeCache();
   const updated = fresh.cases.find((c) => c.id === id) || docToPortfolioCase(docData);
   return { config: fresh.config, cases: fresh.cases, case: updated };
 }
@@ -666,6 +735,7 @@ export async function deletePortfolioCase(id: number): Promise<SiteContentPayloa
   const fresh = await readFirestoreContent();
   const payload = { config: fresh.config, cases: fresh.cases };
   writeCachedSiteContent(payload);
+  purgeEdgeCache();
   return payload;
 }
 
@@ -691,6 +761,7 @@ export async function reorderPortfolioCases(ids: number[]): Promise<SiteContentP
   const fresh = await readFirestoreContent();
   const payload = { config: fresh.config, cases: fresh.cases };
   writeCachedSiteContent(payload);
+  purgeEdgeCache();
   return payload;
 }
 
@@ -738,6 +809,7 @@ export async function resetSiteDefaults(): Promise<SiteContentPayload> {
   const fresh = await readFirestoreContent();
   const payload = { config: fresh.config, cases: fresh.cases };
   writeCachedSiteContent(payload);
+  purgeEdgeCache();
   return payload;
 }
 
