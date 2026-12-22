@@ -524,66 +524,6 @@ img.caseplate {
   }
 }
 
-.offline-curtain {
-  position: fixed;
-  inset: 0;
-  z-index: 55;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background:
-    radial-gradient(circle at 50% 35%, rgba(25, 86, 58, 0.28), rgba(7, 24, 17, 0.98) 70%),
-    #071811;
-  color: #f4f7f5;
-  text-align: center;
-}
-
-.offline-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 16px;
-  max-width: 440px;
-}
-
-.offline-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.06);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
-  letter-spacing: 0.16em;
-  color: rgba(244, 247, 245, 0.78);
-}
-
-.offline-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #f59e0b;
-}
-
-.offline-wordmark {
-  margin: 0;
-  font-family: 'Anton', sans-serif;
-  font-size: clamp(36px, 7vw, 60px);
-  letter-spacing: 0.04em;
-  line-height: 1;
-  color: #ffffff;
-}
-
-.offline-desc {
-  margin: 0;
-  font-size: 14.5px;
-  line-height: 1.65;
-  color: rgba(235, 242, 238, 0.74);
-}
-
 .screen-hit {
   position: absolute;
   left: 272.8px;

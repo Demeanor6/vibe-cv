@@ -1,13 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import {
-  fetchSiteContent,
-  fetchSiteOnlineStatus,
-  prefetchSiteContent,
-  readCachedSiteContent,
-  siteOfflineMessageRef,
-  siteOfflineRef,
-} from '@/api/cms';
+import { fetchSiteContent, prefetchSiteContent, readCachedSiteContent } from '@/api/cms';
 import {
   ensureDisplayMediaUrl,
   getDisplayMediaUrl,
@@ -39,7 +32,6 @@ const cachedCloudBoot = readCachedSiteContent();
 const initialCloudPrefetch = cachedCloudBoot
   ? fetchSiteContent({ forceRefresh: true, strict: true })
   : prefetchSiteContent();
-void fetchSiteOnlineStatus();
 if (cachedCloudBoot) {
   preloadPayloadMedia(cachedCloudBoot);
   if (typeof document !== 'undefined' && cachedCloudBoot.config.site_title) {
@@ -71,8 +63,6 @@ const currentIndex = ref(0);
 // Overlays
 const resumeOpen = ref(false);
 const adminOpen = ref(false);
-const siteOffline = siteOfflineRef;
-const siteOfflineMessage = siteOfflineMessageRef;
 
 const pre = reactive({
   tags: [true, true, true, true],
@@ -248,7 +238,7 @@ function setCaseVideoRef(el: unknown, index: number) {
 }
 
 function isOverlayActive(): boolean {
-  return resumeOpen.value || adminOpen.value || siteOffline.value;
+  return resumeOpen.value || adminOpen.value;
 }
 
 async function applyContentPayload(payload: SiteContentPayload) {
@@ -1517,22 +1507,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="stageRef" class="stage" :class="{ 'm-case': isCasePose }">
-    <!-- Offline / Maintenance Curtain (shown to public visitors when admin takes the site offline) -->
-    <div v-if="siteOffline && !adminOpen" class="offline-curtain" role="status" aria-live="polite">
-      <div class="offline-card">
-        <div class="offline-pill">
-          <span class="offline-dot" aria-hidden="true" />
-          <span>OFFLINE // MAINTENANCE</span>
-        </div>
-        <h1 class="offline-wordmark">{{ siteConfig.wordmark || 'PORTFOLIO' }}</h1>
-        <p class="offline-desc">
-          {{ siteOfflineMessage || '网站正在更新维护中，暂未对外开放。' }}
-        </p>
-      </div>
-    </div>
-
     <!-- Minimal ambient boot curtain shown only on first uncached cloud fetch -->
-    <div v-if="!contentReady && !adminOpen && !siteOffline" class="boot-curtain" aria-hidden="true">
+    <div v-if="!contentReady && !adminOpen" class="boot-curtain" aria-hidden="true">
       <div class="boot-line"><span class="boot-pulse" /></div>
     </div>
 
